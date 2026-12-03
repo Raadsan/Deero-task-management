@@ -141,7 +141,7 @@ export function resolveTaskDisplayStatus(
     features?: unknown;
     assgineeId?: string;
     assignedToId?: string;
-    assignedTo?: { id: string };
+    assignedTo?: { id?: string | null } | null;
     transferHistory?: Array<{ fromAssigneeId?: string }>;
     startDate?: Date | string | null;
   },
@@ -281,7 +281,7 @@ export function formatTaskDeadline(
     extraTimeHours?: number | null;
     assgineeId?: string;
     assignedToId?: string;
-    assignedTo?: { id: string };
+    assignedTo?: { id?: string | null } | null;
     transferHistory?: Array<{ fromAssigneeId?: string }>;
   },
 ) {
