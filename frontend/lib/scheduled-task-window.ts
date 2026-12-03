@@ -8,6 +8,8 @@ export type ScheduledEvaluation = {
   scheduled: boolean;
   status: "pending" | "in_progress" | "pending_review" | "completed" | "overdue" | "on_hold" | null;
   canUpdateProgress: boolean;
+  /** Estimated-duration project tasks: employee must click Start before progress updates. */
+  canStartTask?: boolean;
   reason: string;
   startAt: Date | null;
   endAt: Date | null;
@@ -36,6 +38,10 @@ export type HoldEvent = {
   userName?: string | null;
 };
 
+export function isTaskHoldActive(features: unknown): boolean {
+  return Boolean(objectFeatures(features)?.holdActive);
+}
+
 export function holdSnapshot(features: unknown, now: number | Date = Date.now()) {
   const source = objectFeatures(features) || {};
   const history = Array.isArray(source.holdHistory) ? source.holdHistory as HoldEvent[] : [];
@@ -47,8 +53,16 @@ export function holdSnapshot(features: unknown, now: number | Date = Date.now())
     : 0;
   const completedMs = Math.max(0, Number(source.totalHoldMs) || 0);
   const totalHoldMs = completedMs + openMs;
-  const originalEndTime = String(source.originalEndTime || source.endTime || "").slice(0, 5);
-  const originalEndDate = String(source.originalEndDate || source.scheduledDate || "").slice(0, 10);
+  const durationBased = String(source.durationMode || "").toLowerCase() === "duration";
+  const computedDurationEnd = durationBased && durationTaskActualStart(source)
+    ? durationExpectedEndParts(source)
+    : null;
+  let originalEndTime = String(source.originalEndTime || source.endTime || "").slice(0, 5);
+  let originalEndDate = String(source.originalEndDate || source.scheduledDate || "").slice(0, 10);
+  if (computedDurationEnd) {
+    originalEndTime = computedDurationEnd.time;
+    originalEndDate = computedDurationEnd.date;
+  }
   const shifted = /^\d{2}:\d{2}$/.test(originalEndTime) && /^\d{4}-\d{2}-\d{2}$/.test(originalEndDate)
     ? shiftZonedSlot(originalEndDate, originalEndTime, clockHoldMs(totalHoldMs))
     : null;
@@ -157,11 +171,19 @@ export function isHistoricalScheduledDate(dateStr: string, now: number | Date = 
 
 /** Initial status only — scheduled work period already ended when the project task is first saved. Keep in sync with backend. */
 export function shouldAutoCompleteNewProjectTask(
-  task: { scheduledDate?: string | null; endTime?: string | null },
+  task: {
+    scheduledDate?: string | null;
+    endTime?: string | null;
+    durationMode?: string;
+    features?: unknown;
+  },
   now: number | Date = Date.now(),
 ) {
   const date = String(task?.scheduledDate || "").slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  if (isDurationBasedProjectTask(task)) {
+    return isHistoricalScheduledDate(date, now);
+  }
   if (isHistoricalScheduledDate(date, now)) return true;
 
   const current = zonedNowParts(now);
@@ -213,14 +235,34 @@ export function scheduleSignature(task: { scheduledDate?: string; startTime?: st
   ].join("|");
 }
 
+export function parseWorkingHoursWindow(hours: string): { start: string; end: string } {
+  const match = /^(\d{2}:\d{2})\s*-\s*(\d{2}:\d{2})$/.exec(String(hours || "").trim());
+  if (!match) return { start: "09:00", end: "17:00" };
+  const start = match[1];
+  const end = match[2];
+  return end > start ? { start, end } : { start: "09:00", end: "17:00" };
+}
+
+function companyWorkingWindow(features: Record<string, unknown> | null): { start: string; end: string } {
+  const hours = String(features?.companyWorkingHours || features?.workingHours || "09:00-17:00");
+  return parseWorkingHoursWindow(hours);
+}
+
 /** Empty string when the slot is allowed. Unscheduled tasks are allowed. */
 export function pastScheduleError(
-  task: { scheduledDate?: string; startTime?: string; endTime?: string },
+  task: {
+    scheduledDate?: string;
+    startTime?: string;
+    endTime?: string;
+    durationMode?: string;
+    features?: unknown;
+  },
   now: number | Date = Date.now(),
   options: PastScheduleOptions = {},
 ) {
   const date = String(task.scheduledDate || "").slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return "";
+  const durationBased = isDurationBasedProjectTask(task);
   const start = String(task.startTime || "").slice(0, 5);
   const end = String(task.endTime || "").slice(0, 5);
   if (start && end && end <= start) return "End time must be later than the start time.";
@@ -231,6 +273,12 @@ export function pastScheduleError(
   }
   if (date === current.date) {
     if (options.allowEarlierTodayTimes) return "";
+    if (durationBased) {
+      const feat = objectFeatures(task.features) || (task as Record<string, unknown>);
+      const window = companyWorkingWindow(feat);
+      if (current.time >= window.end) return PAST_SCHEDULE_MESSAGE;
+      return "";
+    }
     if (!/^\d{2}:\d{2}$/.test(start) || start <= current.time) return PAST_SCHEDULE_MESSAGE;
   }
   return "";
@@ -268,14 +316,146 @@ function dateLabel(dateStr: string) {
   });
 }
 
+export function isDurationBasedProjectTask(task: {
+  durationMode?: string;
+  features?: unknown;
+} | null | undefined) {
+  const fromTask = String((task as { durationMode?: string })?.durationMode || "").toLowerCase();
+  if (fromTask === "duration") return true;
+  const features = objectFeatures(task?.features);
+  return String(features?.durationMode || "").toLowerCase() === "duration";
+}
+
+export function durationTaskActualStart(features: unknown): string {
+  const source = objectFeatures(features);
+  return source?.actualStartAt ? String(source.actualStartAt) : "";
+}
+
+export function durationTaskExpectedEndMs(features: unknown): number | null {
+  const source = objectFeatures(features);
+  if (!source) return null;
+  const started = durationTaskActualStart(source);
+  const minutes = Math.max(0, Number(source.estimatedDurationMinutes) || 0);
+  if (!started || minutes <= 0) return null;
+  const startMs = new Date(started).getTime();
+  if (Number.isNaN(startMs)) return null;
+  return startMs + minutes * 60_000;
+}
+
+export function durationExpectedEndParts(features: unknown, timeZone = APP_TIMEZONE) {
+  const endMs = durationTaskExpectedEndMs(features);
+  if (endMs == null) return null;
+  const parts = zonedNowParts(new Date(endMs), timeZone);
+  return { date: parts.date, time: parts.time, endAt: new Date(endMs) };
+}
+
+export function formatDurationExpectedEnd(
+  features: unknown,
+  localeOpts: Intl.DateTimeFormatOptions = {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  },
+): string {
+  const endMs = durationTaskExpectedEndMs(features);
+  if (endMs == null) return "";
+  return new Date(endMs).toLocaleString("en-US", localeOpts);
+}
+
+export function durationTaskActualEnd(
+  features: unknown,
+  completedAt?: string | Date | null,
+): string {
+  const source = objectFeatures(features);
+  if (source?.actualCompletedAt) return String(source.actualCompletedAt);
+  if (completedAt) {
+    const parsed = new Date(completedAt);
+    if (!Number.isNaN(parsed.getTime())) return parsed.toISOString();
+  }
+  return "";
+}
+
+export function formatEstimatedMinutesLabel(minutes?: number | null): string {
+  const total = Math.max(0, Number(minutes) || 0);
+  if (!total) return "—";
+  const hours = Math.floor(total / 60);
+  const mins = total % 60;
+  if (hours && mins) return `${hours}h ${mins}m`;
+  if (hours) return `${hours}h`;
+  return `${mins}m`;
+}
+
+function evaluateDurationProjectTask(
+  task: { status?: string; progress?: number; features?: unknown; projectId?: string | null },
+  features: Record<string, unknown>,
+  date: string,
+): ScheduledEvaluation {
+  const progress = Number(task?.progress ?? 0);
+  const dbStatus = String(task?.status || "pending").toLowerCase();
+  const actualStart = durationTaskActualStart(features);
+  const estimatedMinutes = Number(features?.estimatedDurationMinutes) || 0;
+  const estLabel = formatEstimatedMinutesLabel(estimatedMinutes);
+  const startedAt = actualStart ? new Date(actualStart) : null;
+  const expectedEnd = durationExpectedEndParts(features);
+  const base = {
+    scheduled: true,
+    dateLabel: dateLabel(date),
+    startLabel: startedAt && !Number.isNaN(startedAt.getTime())
+      ? startedAt.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })
+      : "",
+    endLabel: expectedEnd?.endAt
+      ? expectedEnd.endAt.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })
+      : estLabel,
+    startAt: startedAt && !Number.isNaN(startedAt.getTime()) ? startedAt : null,
+    endAt: expectedEnd?.endAt ?? null,
+    onHold: false as const,
+  };
+
+  if (dbStatus === "completed" && progress >= 100) {
+    return {
+      ...base,
+      status: "completed",
+      canUpdateProgress: false,
+      canStartTask: false,
+      reason: "This task is completed. Progress can no longer be changed.",
+    };
+  }
+
+  if (!actualStart) {
+    const legacyStarted = dbStatus === "in_progress";
+    return {
+      ...base,
+      status: legacyStarted ? "in_progress" : "pending",
+      canUpdateProgress: legacyStarted,
+      canStartTask: !legacyStarted,
+      reason: legacyStarted ? "" : "Click Start when you begin working on this task.",
+    };
+  }
+
+  return {
+    ...base,
+    status: "in_progress",
+    canUpdateProgress: true,
+    canStartTask: false,
+    reason: "",
+  };
+}
+
 export function evaluateScheduledTask(
-  task: { status?: string; progress?: number; features?: unknown } | null | undefined,
+  task: { status?: string; progress?: number; features?: unknown; durationMode?: string } | null | undefined,
   now: number | Date = Date.now(),
 ): ScheduledEvaluation {
   const features = objectFeatures(task?.features);
+  const durationBased = isDurationBasedProjectTask(task);
   const date = String(features?.scheduledDate || "").slice(0, 10);
-  const startTime = String(features?.startTime || "");
-  const endTime = String(features?.endTime || "");
+  const workingWindow = durationBased && features ? companyWorkingWindow(features) : null;
+  const startTime = durationBased
+    ? (workingWindow?.start || "09:00")
+    : String(features?.startTime || "");
+  const endTime = durationBased
+    ? (workingWindow?.end || "17:00")
+    : String(features?.endTime || "");
   const empty: ScheduledEvaluation = {
     scheduled: false,
     status: null,
@@ -293,14 +473,40 @@ export function evaluateScheduledTask(
   const extraMs = Math.max(0, Number((task as { extraTimeMinutes?: number })?.extraTimeMinutes || 0)) * 60_000;
   const effectiveEndAt = endAt ? new Date(endAt.getTime() + extraMs) : null;
   const dbStatus = String(task?.status || "pending").toLowerCase();
+  const isProjectTask =
+    Boolean((task as { projectId?: string | null })?.projectId) || Boolean(features?.projectTask);
 
-  if (features?.holdActive || dbStatus === "on_hold") {
+  if (durationBased && isProjectTask && features) {
+    const durationEval = evaluateDurationProjectTask(task, features, date);
+    if (isTaskHoldActive(features)) {
+      return {
+        ...durationEval,
+        status: "on_hold",
+        onHold: true,
+        canUpdateProgress: false,
+        canStartTask: false,
+        reason: "This task is on hold. Progress updates are locked until the task is resumed.",
+      };
+    }
+    if (dbStatus === "pending_review") {
+      return {
+        ...durationEval,
+        status: "pending_review",
+        canUpdateProgress: false,
+        canStartTask: false,
+        reason: "This task is awaiting manager review.",
+      };
+    }
+    return durationEval;
+  }
+
+  if (isTaskHoldActive(features)) {
     return {
       scheduled: true,
       status: "on_hold",
       onHold: true,
       canUpdateProgress: false,
-      reason: "This task is on hold. Progress updates are locked until a manager resumes it.",
+      reason: "This task is on hold. Progress updates are locked until the task is resumed.",
       startAt,
       endAt: effectiveEndAt,
       dateLabel: dateLabel(date),
@@ -337,25 +543,9 @@ export function evaluateScheduledTask(
     };
   }
 
-  const progress = Number(task?.progress ?? 0);
-  const isProjectTask =
-    Boolean((task as { projectId?: string | null })?.projectId) || Boolean(features?.projectTask);
-  if (isProjectTask && progress >= 100) {
-    return {
-      scheduled: true,
-      status: "completed",
-      canUpdateProgress: false,
-      reason: "This task is completed. Progress can no longer be changed.",
-      startAt,
-      endAt: effectiveEndAt,
-      dateLabel: dateLabel(date),
-      startLabel: clockLabel(startTime),
-      endLabel: clockLabel(endTime),
-    };
-  }
-
   if (!startAt || !effectiveEndAt || effectiveEndAt <= startAt) return empty;
 
+  const progress = Number(task?.progress ?? 0);
   const moment = now instanceof Date ? now : new Date(now);
   let status: ScheduledEvaluation["status"] = "in_progress";
   let canUpdateProgress = true;

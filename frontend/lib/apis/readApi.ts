@@ -16,8 +16,11 @@ export type ManagementTaskFilters = {
 };
 
 function mapTaskRow(task: any): Task {
+  const assigneeId = String(task.assgineeId ?? task.user?.id ?? "");
   return {
     ...task,
+    assgineeId: assigneeId || task.assgineeId,
+    assignedToId: assigneeId || task.assignedToId,
     progressNotes: (() => {
       if (Array.isArray(task.progressNotes)) return task.progressNotes;
       if (typeof task.progressNotes === "string" && task.progressNotes.trim()) {

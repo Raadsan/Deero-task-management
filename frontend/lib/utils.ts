@@ -3,7 +3,13 @@ import { twMerge } from "tailwind-merge";
 import { DEEERO_SERVICE_SUBCATEGORIES, ROUTES } from "./constants";
 
 import { v4 as uuid } from "uuid";
-import { evaluateScheduledTask } from "@/lib/scheduled-task-window";
+import {
+  durationTaskActualEnd,
+  durationTaskActualStart,
+  evaluateScheduledTask,
+  formatEstimatedMinutesLabel,
+  isDurationBasedProjectTask,
+} from "@/lib/scheduled-task-window";
 import { TaskStatus, UserRole } from "./schema";
 import {
   DashboardViewMetric,
@@ -158,7 +164,6 @@ export function resolveTaskDisplayStatus(
   const dbStatus = String(task.status || "pending").toLowerCase();
   if (dbStatus === "completed") return "completed";
   if (dbStatus === "pending_review") return "pending_review";
-  if (dbStatus === "on_hold") return "on_hold";
   const progress = Number(task.progress ?? 0);
   if (scheduled.scheduled && scheduled.status) {
     return scheduled.status as TaskDisplayStatus;
@@ -225,10 +230,45 @@ export function formatScheduledTask(task: {
     }
   }
 
+  if (isDurationBasedProjectTask({ features: task.features })) {
+    const estimated = formatEstimatedMinutesLabel(Number(features?.estimatedDurationMinutes));
+    const started = durationTaskActualStart(features);
+    const completed = durationTaskActualEnd(features);
+    const actualParts: string[] = [`Est. ${estimated}`];
+    if (started) {
+      actualParts.push(`Started ${new Date(started).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}`);
+      const estimatedMinutes = Number(features?.estimatedDurationMinutes) || 0;
+      if (estimatedMinutes > 0) {
+        const endMs = new Date(started).getTime() + estimatedMinutes * 60_000;
+        actualParts.push(
+          `Ends ${new Date(endMs).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}`,
+        );
+      }
+    }
+    if (completed) {
+      const doneMs = new Date(completed).getTime() - new Date(started).getTime();
+      const worked = started && doneMs > 0 ? formatEstimatedMinutesLabel(Math.round(doneMs / 60000)) : "";
+      actualParts.push(`Done ${new Date(completed).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}`);
+      if (worked) actualParts.push(`Worked ${worked}`);
+    }
+    return { date, time: actualParts.join(" · ") };
+  }
+
   const start = formatClockLabel(String(features?.startTime || ""));
   const end = formatClockLabel(String(features?.endTime || ""));
   const time = start && end ? `${start} – ${end}` : start || end || "Time not set";
   return { date, time };
+}
+
+export function durationTaskWorkingMinutes(
+  features: unknown,
+  completedAt?: string | Date | null,
+): number | null {
+  const started = durationTaskActualStart(features);
+  const completed = durationTaskActualEnd(features, completedAt);
+  if (!started || !completed) return null;
+  const ms = new Date(completed).getTime() - new Date(started).getTime();
+  return ms > 0 ? Math.round(ms / 60000) : null;
 }
 
 export function formatTaskDeadline(

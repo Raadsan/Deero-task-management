@@ -1,5 +1,6 @@
 import { mergeWhere, taskBranchWhere } from "./portfolio-scope.js";
 import { evaluateTaskLifecycle } from "./task-lifecycle.js";
+import { APP_TIMEZONE, objectFeatures } from "./scheduled-task-window.js";
 
 export function managementDisplayStatus(task, now = new Date()) {
   return evaluateTaskLifecycle(task, now).displayStatus;
@@ -59,26 +60,45 @@ export function buildManagementTaskWhere(scope, query = {}) {
     });
   }
 
-  const scheduledFrom = query.scheduledFrom || query.scheduled_from || query.dateFrom;
-  const scheduledTo = query.scheduledTo || query.scheduled_to || query.dateTo;
-  if (scheduledFrom || scheduledTo) {
-    const startDate = { not: null };
-    if (scheduledFrom) {
-      const from = new Date(String(scheduledFrom));
-      if (!Number.isNaN(from.getTime())) startDate.gte = from;
-    }
-    if (scheduledTo) {
-      const to = new Date(String(scheduledTo));
-      if (!Number.isNaN(to.getTime())) {
-        to.setHours(23, 59, 59, 999);
-        startDate.lte = to;
-      }
-    }
-    and.push({ startDate });
-  }
-
   if (and.length) where.AND = [...(where.AND || []), ...and];
   return where;
+}
+
+function ymdInAppTimezone(value) {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: APP_TIMEZONE,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
+/** Calendar day used for management filters (features.scheduledDate or startDate). */
+export function taskScheduledDateYmd(task) {
+  const features = objectFeatures(task?.features);
+  const fromFeatures = String(features?.scheduledDate || "").slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(fromFeatures)) return fromFeatures;
+  if (task?.startDate) return ymdInAppTimezone(task.startDate);
+  return null;
+}
+
+export function filterTasksByScheduledDateRange(tasks, scheduledFrom, scheduledTo) {
+  const fromYmd = scheduledFrom ? String(scheduledFrom).slice(0, 10) : null;
+  const toYmd = scheduledTo ? String(scheduledTo).slice(0, 10) : null;
+  if (!fromYmd && !toYmd) return tasks;
+  return tasks.filter((task) => {
+    const ymd = taskScheduledDateYmd(task);
+    if (!ymd) return false;
+    if (fromYmd && ymd < fromYmd) return false;
+    if (toYmd && ymd > toYmd) return false;
+    return true;
+  });
 }
 
 export function taskMatchesManagementSearch(task, search) {

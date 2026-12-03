@@ -14,11 +14,24 @@ import {
   WEEKDAY_SHORT,
 } from "@/lib/company-working-days";
 import {
+  applyWeeklyDatesToSubTasks,
+  collectWeekdayDates,
   DraftService,
   DraftTask,
+  effectiveDurationMode,
+  formatDurationLabel,
   formatIsoDate,
+  hasScheduledDate,
+  normalizeScheduledDateIso,
+  isTaskScheduleComplete,
   parseIsoDate,
+  parseWorkingHoursWindow,
   projectTaskOverlapWarning,
+  subForTask,
+  subServiceSchedulingStatus,
+  syncDraftTasks,
+  taskNeedsTimeSlot,
+  validateSubWeekdayTimes,
 } from "@/lib/project-schedule";
 import {
   changedScheduleError,
@@ -27,9 +40,10 @@ import {
   PROJECT_REGISTRATION_SCHEDULE_OPTIONS,
   zonedNowParts,
 } from "@/lib/scheduled-task-window";
+import { resolveGenerateRangeForCalendarMonth, type ProjectCycleRange } from "@/lib/project-cycles";
 import { useNow } from "@/lib/use-now";
 import { cn } from "@/lib/utils";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 
 const PALETTE = [
   "bg-rose-100 text-rose-800",
@@ -52,6 +66,9 @@ type Props = {
   staff: Staff[];
   startDate: string;
   endDate: string;
+  generationStart?: string;
+  generationEnd?: string;
+  generationCycles?: ProjectCycleRange[];
   monthly: boolean;
   workingDays: number[];
   hours: string;
@@ -71,6 +88,15 @@ function serviceColor(serviceId: string) {
 
 function staffName(staff: Staff[], id: string) {
   return staff.find((person) => person.id === id)?.name || "Unassigned";
+}
+
+/** Viewed month is independent of contract/project start — default to today in app timezone. */
+function initialCalendarMonth(): Date {
+  const today = zonedNowParts().date;
+  const parsed = parseIsoDate(today);
+  if (parsed) return new Date(parsed.getFullYear(), parsed.getMonth(), 1);
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), 1);
 }
 
 function buildMonthCells(cursor: Date) {
@@ -99,6 +125,10 @@ export default function ProjectSchedulePlanner({
   staff,
   startDate,
   endDate,
+  generationStart,
+  generationEnd,
+  generationCycles = [],
+  monthly,
   workingDays,
   hours,
   notes,
@@ -110,11 +140,8 @@ export default function ProjectSchedulePlanner({
 }: Props) {
   const now = useNow();
   const todayParts = zonedNowParts(now);
-  const initial = parseIsoDate(startDate) ?? new Date();
-  const openingDay = startDate || zonedNowParts().date;
-  const opening = parseIsoDate(openingDay) ?? initial;
-  const [cursor, setCursor] = useState(() => new Date(opening.getFullYear(), opening.getMonth(), 1));
-  const [selectedDate, setSelectedDate] = useState(openingDay);
+  const [cursor, setCursor] = useState(initialCalendarMonth);
+  const [selectedDate, setSelectedDate] = useState(() => zonedNowParts(now).date);
   const [view, setView] = useState<"calendar" | "list">("calendar");
   const [serviceFilter, setServiceFilter] = useState("");
   const [employeeFilter, setEmployeeFilter] = useState("");
@@ -125,25 +152,17 @@ export default function ProjectSchedulePlanner({
   const [focusKey, setFocusKey] = useState("");
   const editorRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    const today = zonedNowParts().date;
-    const day = startDate || today;
-    const next = parseIsoDate(day);
-    if (!next) return;
-    setCursor(new Date(next.getFullYear(), next.getMonth(), 1));
-    setSelectedDate(day);
-  }, [startDate]);
-
   const rangeStart = startDate;
   const rangeEnd = endDate || startDate;
   const cells = buildMonthCells(cursor);
   const tasksByDate = useMemo(() => {
     const map = new Map<string, DraftTask[]>();
     tasks.forEach((task) => {
-      if (!task.scheduledDate) return;
-      const list = map.get(task.scheduledDate) ?? [];
+      const day = normalizeScheduledDateIso(task.scheduledDate);
+      if (!day) return;
+      const list = map.get(day) ?? [];
       list.push(task);
-      map.set(task.scheduledDate, list);
+      map.set(day, list);
     });
     return map;
   }, [tasks]);
@@ -161,7 +180,7 @@ export default function ProjectSchedulePlanner({
         }
         if (rangeStart && task.scheduledDate < rangeStart) notesForTask.push("Before the project starts");
         if (rangeEnd && task.scheduledDate > rangeEnd) notesForTask.push("After the project ends");
-        if (task.startTime && task.endTime && task.endTime <= task.startTime) {
+        if (taskNeedsTimeSlot(task, subForTask(services, task)) && task.startTime && task.endTime && task.endTime <= task.startTime) {
           notesForTask.push("End time must be later than the start time");
         }
         const past = changedScheduleError(task, originalSchedules, now, PROJECT_REGISTRATION_SCHEDULE_OPTIONS);
@@ -169,7 +188,15 @@ export default function ProjectSchedulePlanner({
         if (isHistoricalScheduledDate(task.scheduledDate, now) && !task.id) {
           notesForTask.push("Will be saved as completed (100%)");
         }
-        const overlapWarning = projectTaskOverlapWarning(task, tasks);
+        const sub = subForTask(services, task);
+        const durationMode = effectiveDurationMode(task, sub);
+        const overlapWarning = projectTaskOverlapWarning(
+          { ...task, durationMode },
+          tasks.map((entry) => ({
+            ...entry,
+            durationMode: effectiveDurationMode(entry, subForTask(services, entry)),
+          })),
+        );
         if (overlapWarning) notesForTask.push(overlapWarning);
       }
       if (notesForTask.length) messages.set(task.clientKey, notesForTask);
@@ -236,17 +263,18 @@ export default function ProjectSchedulePlanner({
     service.subServices
       .filter((sub) => sub.name.trim() || Number(sub.quantity) > 0)
       .map((sub) => {
-        const items = tasks.filter((task) => task.subServiceKey === sub.clientKey);
-        const scheduled = items.filter((task) => task.scheduledDate).length;
+        const items = tasks.filter((task) => task.subServiceKey === sub.clientKey && !task.isExtra);
+        const qty = Math.max(Number(sub.quantity) || 0, items.length);
+        const scheduling = subServiceSchedulingStatus(tasks, sub);
         return {
           key: sub.clientKey,
           name: sub.name.trim() || "Item",
           serviceName: service.serviceName,
           serviceId: service.serviceId,
-          quantity: items.length,
+          quantity: qty,
           unit: sub.unit,
           employee: staffName(staff, sub.assigneeId),
-          status: items.length === 0 ? "No items" : scheduled === 0 ? "Not scheduled" : scheduled === items.length ? "Fully scheduled" : `${scheduled}/${items.length} scheduled`,
+          status: items.length === 0 ? "No items" : scheduling.label,
         };
       }),
   );
@@ -274,8 +302,77 @@ export default function ProjectSchedulePlanner({
     }
   }
 
-  const unscheduled = tasks.filter((task) => !task.scheduledDate || !task.startTime || !task.endTime);
+  const unscheduled = tasks.filter((task) => !isTaskScheduleComplete(task, subForTask(services, task)));
   const monthLabel = cursor.toLocaleString(undefined, { month: "long", year: "numeric" });
+
+  function applyWeeklyPattern(subKey: string) {
+    const sub = services.flatMap((service) => service.subServices).find((item) => item.clientKey === subKey);
+    if (!sub) return;
+    const timeError = validateSubWeekdayTimes(sub);
+    if (timeError) {
+      toast.error(timeError);
+      return;
+    }
+    const weekdays = sub.weeklyWeekdays || [];
+    if (!weekdays.length) {
+      toast.error("Select at least one weekday for this sub service on the Services tab.");
+      return;
+    }
+    const periodEnd = generationEnd || endDate || "";
+    const monthRange = resolveGenerateRangeForCalendarMonth(
+      cursor.getFullYear(),
+      cursor.getMonth(),
+      generationStart || startDate,
+      periodEnd,
+      generationCycles,
+      monthly,
+    );
+    if (!monthRange) {
+      toast.error("This calendar month is outside the project or monthly cycle. Change the month or project dates.");
+      return;
+    }
+    const { start: rangeStart, end: rangeEnd, monthLabel: generateMonthLabel } = monthRange;
+    const syncedTasks = syncDraftTasks(services, tasks);
+    const contractTasks = syncedTasks.filter((task) => task.subServiceKey === subKey && !task.isExtra);
+    const configuredQty = Number(sub.quantity);
+    const qty = Math.max(Number.isFinite(configuredQty) && configuredQty > 0 ? configuredQty : 0, contractTasks.length);
+    if (qty < 1) {
+      toast.error("Set a quantity greater than zero on the Services tab.");
+      return;
+    }
+    const dates = collectWeekdayDates(rangeStart, rangeEnd, weekdays, qty);
+    if (dates.length < qty) {
+      toast.error(
+        `Only ${dates.length} matching ${weekdays.map((day) => WEEKDAY_SHORT[day]).join("/")} day(s) in range — need ${qty}. Adjust quantity or extend the project/cycle dates.`,
+      );
+      return;
+    }
+    if (!dates.length) {
+      toast.error("No matching weekdays in the project date range.");
+      return;
+    }
+    const result = applyWeeklyDatesToSubTasks(syncedTasks, subKey, dates, sub, {
+      defaultTimes: parseWorkingHoursWindow(hours),
+      replaceWeeklyDates: true,
+    });
+    onTasksChange(result.tasks);
+    const assignedForSub = result.tasks.filter(
+      (task) => task.subServiceKey === subKey && !task.isExtra && hasScheduledDate(task),
+    );
+    if (assignedForSub.length < qty) {
+      toast.error(
+        `Only ${assignedForSub.length} of ${qty} "${sub.name || "sub service"}" items received dates. Check project/cycle end date or quantity.`,
+      );
+    }
+    if (result.unchanged) {
+      toast.success(`${sub.name || "Sub service"}: dates already generated (${dates.length}/${qty}).`);
+      return;
+    }
+    const assignedSlots = result.tasks.filter((task) => task.subServiceKey === subKey && !task.isExtra && hasScheduledDate(task)).length;
+    toast.success(
+      `Assigned ${assignedSlots}/${qty} dates for ${sub.name || "sub service"} in ${generateMonthLabel} (${result.assignedCount} updated).`,
+    );
+  }
 
   return (
     <div className="space-y-5">
@@ -318,6 +415,48 @@ export default function ProjectSchedulePlanner({
           </label>
         </div>
       </div>
+
+      {services.some((service) => service.subServices.some((sub) => sub.scheduleMode === "weekly_recurring")) ? (
+        <div className="rounded-lg border border-zinc-200 p-4">
+          <p className="mb-2 text-xs font-medium uppercase tracking-wide text-zinc-500">Recurring weekly schedule</p>
+          <p className="mb-3 text-sm text-zinc-500">
+            Generate dates for the month shown on the calendar (use Previous/Next), up to each sub&apos;s quantity. Review and adjust before saving.
+          </p>
+          <div className="space-y-2">
+            {services.flatMap((service) =>
+              service.subServices
+                .filter((sub) => sub.scheduleMode === "weekly_recurring")
+                .map((sub) => {
+                  const weekdays = (sub.weeklyWeekdays || [])
+                    .map((day) => WEEKDAY_SHORT[day])
+                    .filter(Boolean)
+                    .join(", ");
+                  const qty = Math.max(
+                    Number(sub.quantity) || 0,
+                    tasks.filter((task) => task.subServiceKey === sub.clientKey && !task.isExtra).length,
+                  );
+                  const scheduling = subServiceSchedulingStatus(tasks, sub);
+                  return (
+                    <div
+                      key={sub.clientKey}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-zinc-100 px-3 py-2"
+                    >
+                      <div>
+                        <p className="text-sm font-medium">{sub.name || "Sub service"}</p>
+                        <p className="text-xs text-zinc-500">
+                          {service.serviceName} · {weekdays || "No weekdays selected"} · Qty {qty} · {scheduling.label}
+                        </p>
+                      </div>
+                      <Button type="button" size="sm" variant="outline" onClick={() => applyWeeklyPattern(sub.clientKey)}>
+                        Generate dates
+                      </Button>
+                    </div>
+                  );
+                }),
+            )}
+          </div>
+        </div>
+      ) : null}
 
       <div className="overflow-x-auto rounded-lg border border-zinc-200">
         <table className="w-full text-sm">
@@ -545,7 +684,10 @@ export default function ProjectSchedulePlanner({
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((task) => (
+                {filtered.map((task) => {
+                  const sub = subForTask(services, task);
+                  const needsSlot = taskNeedsTimeSlot(task, sub);
+                  return (
                   <tr key={task.clientKey} className="border-t border-zinc-100 align-top">
                     <td className="py-2 pr-2">
                       <input
@@ -580,13 +722,26 @@ export default function ProjectSchedulePlanner({
                         {staff.map((person) => <option key={person.id} value={person.id}>{person.name}</option>)}
                       </select>
                     </td>
-                    <td className="pr-2"><input type="time" className={fieldClass} value={task.startTime} onChange={(event) => patchTask(task.clientKey, { startTime: event.target.value })} /></td>
-                    <td className="pr-2"><input type="time" className={fieldClass} value={task.endTime} onChange={(event) => patchTask(task.clientKey, { endTime: event.target.value })} /></td>
+                    <td className="pr-2">
+                      {needsSlot ? (
+                        <input type="time" className={fieldClass} value={task.startTime} onChange={(event) => patchTask(task.clientKey, { startTime: event.target.value })} />
+                      ) : (
+                        <span className="text-xs text-zinc-400">—</span>
+                      )}
+                    </td>
+                    <td className="pr-2">
+                      {needsSlot ? (
+                        <input type="time" className={fieldClass} value={task.endTime} onChange={(event) => patchTask(task.clientKey, { endTime: event.target.value })} />
+                      ) : (
+                        <span className="text-xs text-zinc-500">{formatDurationLabel(task.estimatedDurationMinutes ?? sub?.estimatedDurationMinutes)}</span>
+                      )}
+                    </td>
                     <td>
                       <button type="button" className="text-xs text-zinc-500 hover:underline" onClick={() => patchTask(task.clientKey, { scheduledDate: "" })}>Clear date</button>
                     </td>
                   </tr>
-                ))}
+                );
+                })}
               </tbody>
             </table>
           </div>
@@ -625,6 +780,8 @@ function TaskEditor({
   onChange: (patch: Partial<DraftTask>) => void;
   onClear: () => void;
 }) {
+  const sub = subForTask(services, task);
+  const needsSlot = taskNeedsTimeSlot(task, sub);
   return (
     <div data-task-key={task.clientKey} className={cn("rounded-md border border-zinc-100 p-2", highlighted && "border-primary ring-1 ring-primary")}>
       <div className="mb-2 flex items-center justify-between gap-2">
@@ -634,17 +791,28 @@ function TaskEditor({
         </div>
         <button type="button" className="text-xs text-zinc-500 hover:underline" onClick={onClear}>Remove from this date</button>
       </div>
-      <div className="grid gap-2 sm:grid-cols-3">
+      <div className={cn("grid gap-2", needsSlot ? "sm:grid-cols-3" : "sm:grid-cols-2")}>
         <select className={fieldClass} value={task.assigneeId} onChange={(event) => onChange({ assigneeId: event.target.value })}>
           <option value="">Unassigned</option>
           {staff.map((person) => <option key={person.id} value={person.id}>{person.name}</option>)}
         </select>
-        <label className="text-xs text-zinc-500">Start time
-          <input type="time" min={minStartTime || undefined} className={fieldClass} value={task.startTime} onChange={(event) => onChange({ startTime: event.target.value })} />
-        </label>
-        <label className="text-xs text-zinc-500">End time
-          <input type="time" className={fieldClass} value={task.endTime} onChange={(event) => onChange({ endTime: event.target.value })} />
-        </label>
+        {needsSlot ? (
+          <>
+            <label className="text-xs text-zinc-500">Start time
+              <input type="time" min={minStartTime || undefined} className={fieldClass} value={task.startTime} onChange={(event) => onChange({ startTime: event.target.value })} />
+            </label>
+            <label className="text-xs text-zinc-500">End time
+              <input type="time" className={fieldClass} value={task.endTime} onChange={(event) => onChange({ endTime: event.target.value })} />
+            </label>
+          </>
+        ) : (
+          <label className="text-xs text-zinc-500">Estimated duration
+            <p className={cn(fieldClass, "flex items-center text-zinc-700")}>
+              {formatDurationLabel(task.estimatedDurationMinutes ?? sub?.estimatedDurationMinutes)}
+            </p>
+            <span className="mt-0.5 block text-[10px] text-zinc-400">Edit default on the Services tab. Work may start any time on this date.</span>
+          </label>
+        )}
       </div>
       <label className="mt-2 block text-xs text-zinc-500">Scheduled date
         <input

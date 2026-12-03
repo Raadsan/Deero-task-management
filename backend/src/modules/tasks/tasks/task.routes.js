@@ -8,6 +8,7 @@ import {
   deleteTask,
   holdTask,
   resumeTask,
+  startTask,
   submitTaskForReview,
   approveTask,
   rejectTask,
@@ -31,6 +32,7 @@ router.get("/:id", getTaskById);
 router.post("/", createTask);
 router.post("/:id/hold", holdTask);
 router.post("/:id/resume", resumeTask);
+router.post("/:id/start", startTask);
 router.post("/:id/submit-review", submitTaskForReview);
 router.post("/:id/approve", approveTask);
 router.post("/:id/reject", rejectTask);

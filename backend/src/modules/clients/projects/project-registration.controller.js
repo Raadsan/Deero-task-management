@@ -57,7 +57,32 @@ function scheduleInstant(dateValue, timeValue) {
   return new Date(year, month - 1, day, hours, minutes, 0, 0);
 }
 
+function durationModeOf(task) {
+  const raw = task?.durationMode ?? task?.features?.durationMode;
+  return String(raw || "time_slot").toLowerCase();
+}
+
+function remapSubScheduleKeys(subSchedules, subIdByKey) {
+  if (!subSchedules || typeof subSchedules !== "object" || Array.isArray(subSchedules)) return subSchedules;
+  const remapped = {};
+  for (const [key, config] of Object.entries(subSchedules)) {
+    const nextKey = subIdByKey.get(key) || key;
+    remapped[nextKey] = config;
+  }
+  return remapped;
+}
+
 function validateTaskSlot(task) {
+  if (durationModeOf(task) === "duration") {
+    const date = String(task.scheduledDate || "").slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      const minutes = Number(task.estimatedDurationMinutes ?? task.features?.estimatedDurationMinutes);
+      if (!Number.isFinite(minutes) || minutes <= 0) {
+        return `Estimated duration is required for ${task.name || "a task"}`;
+      }
+    }
+    return "";
+  }
   const start = String(task.startTime || "");
   const end = String(task.endTime || "");
   if (start && end && end <= start) {
@@ -66,7 +91,7 @@ function validateTaskSlot(task) {
   return "";
 }
 
-function projectTaskFields(task, assigneeId, projectId, cycleId, subIdByKey) {
+function projectTaskFields(task, assigneeId, projectId, cycleId, subIdByKey, companyWorkingHours = "09:00-17:00") {
   return {
     description: task.name || task.description || "Project task",
     priority: mapPriority(task.priority),
@@ -90,9 +115,20 @@ function projectTaskFields(task, assigneeId, projectId, cycleId, subIdByKey) {
       ...(task.extraReason ? { extraReason: String(task.extraReason).trim() } : {}),
       priorityLabel: task.priority || "medium",
       scheduledDate: task.scheduledDate ? String(task.scheduledDate).slice(0, 10) : null,
-      startTime: task.startTime || null,
-      endTime: task.endTime || null,
+      startTime: durationModeOf(task) === "duration" ? null : (task.startTime || null),
+      endTime: durationModeOf(task) === "duration" ? null : (task.endTime || null),
       scheduleNotes: task.notes || null,
+      durationMode: durationModeOf(task) === "duration" ? "duration" : "time_slot",
+      scheduleMode: String(task.scheduleMode || "specific").toLowerCase() === "weekly_recurring"
+        ? "weekly_recurring"
+        : "specific",
+      estimatedDurationMinutes: Math.max(
+        0,
+        Number(task.estimatedDurationMinutes ?? task.estimatedDuration ?? 0) || 0,
+      ) || null,
+      ...(durationModeOf(task) === "duration"
+        ? { companyWorkingHours: String(companyWorkingHours || "09:00-17:00") }
+        : {}),
     },
   };
 }
@@ -122,6 +158,16 @@ function initialNewProjectTaskData(task, fields, now = new Date()) {
       features: { ...fields.features, projectStatus: "COMPLETED" },
     };
   }
+  if (durationModeOf(task) === "duration") {
+    return {
+      status: "pending",
+      progress: 0,
+      completedAt: undefined,
+      progressUpdatedAt: undefined,
+      startDate: fields.startDate,
+      features: { ...fields.features, projectStatus: "PENDING" },
+    };
+  }
   const evaluation = evaluateScheduledTask({ ...fields, progress: 0, status: "pending" }, now);
   return {
     status: evaluation.scheduled ? evaluation.status : mapTaskStatus(task.status),
@@ -133,11 +179,13 @@ function initialNewProjectTaskData(task, fields, now = new Date()) {
   };
 }
 
-function hasValidProjectTaskSchedule(schedule) {
+function hasValidProjectTaskSchedule(schedule, durationMode = "time_slot") {
   const date = String(schedule?.scheduledDate || "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  if (String(durationMode).toLowerCase() === "duration") return true;
   const start = /^(\d{2}:\d{2})/.exec(String(schedule?.startTime || ""))?.[1] || "";
   const end = /^(\d{2}:\d{2})/.exec(String(schedule?.endTime || ""))?.[1] || "";
-  return /^\d{4}-\d{2}-\d{2}$/.test(date) && /^\d{2}:\d{2}$/.test(start) && /^\d{2}:\d{2}$/.test(end);
+  return /^\d{2}:\d{2}$/.test(start) && /^\d{2}:\d{2}$/.test(end);
 }
 
 /** Edit Project save — recalculate status when the task schedule changes. */
@@ -148,7 +196,8 @@ function editedProjectTaskScheduleState(task, current, nextFields, mergedFeature
     endTime: task.endTime ?? nextFields.features?.endTime,
   };
 
-  if (!hasValidProjectTaskSchedule(scheduleCheck)) {
+  const durationMode = durationModeOf(task);
+  if (!hasValidProjectTaskSchedule(scheduleCheck, durationMode)) {
     const pendingFeatures = { ...mergedFeatures, projectStatus: "PENDING" };
     delete pendingFeatures.overdueAt;
     return {
@@ -318,7 +367,8 @@ export const registerProject = async (req, res) => {
     }
     const lifecycle = LIFECYCLE.has(data.lifecycleStatus) ? data.lifecycleStatus : "ACTIVE";
     const isDraft = Boolean(data.isDraft) || lifecycle === "DRAFT";
-    const tasks = isDraft ? [] : buildGeneratedTasks(data);
+    const incomingTasks = Array.isArray(data.tasks) ? data.tasks : [];
+    const tasks = incomingTasks.length ? incomingTasks : isDraft ? [] : buildGeneratedTasks(data);
     const existingTaskRows = data.id
       ? await prisma.task.findMany({ where: { projectId: String(data.id) }, select: { id: true, features: true } })
       : [];
@@ -332,6 +382,21 @@ export const registerProject = async (req, res) => {
     const slotError = tasks.map((task) => {
       const timing = validateTaskSlot(task);
       if (timing) return timing;
+      if (isDraft) return "";
+      const durationMode = durationModeOf(task);
+      const scheduleCheck = {
+        scheduledDate: task.scheduledDate,
+        startTime: task.startTime,
+        endTime: task.endTime,
+      };
+      if (
+        scheduleCheck.scheduledDate
+        && !hasValidProjectTaskSchedule(scheduleCheck, durationMode)
+      ) {
+        return durationMode === "duration"
+          ? `${task.name || "A task"}: Estimated duration is required when a date is set`
+          : `${task.name || "A task"}: Start and end times are required when a date is set`;
+      }
       if (task.id && savedSchedules.get(String(task.id)) === scheduleSignature(task)) return "";
       const friday = fridayScheduleErrorForTask(task, savedSchedules, scheduleSignature);
       if (friday) return `${task.name || "A task"}: ${friday}`;
@@ -343,6 +408,7 @@ export const registerProject = async (req, res) => {
     if (!isDraft && tasks.some((task) => !task.assigneeId) && !fallbackAssignee) {
       return res.status(400).json({ success: false, error: "Assign an employee before saving tasks" });
     }
+    const companyWorkingHours = String(data.schedule?.hours || "09:00-17:00");
 
     const result = await prisma.$transaction(async (tx) => {
       const id = data.id || (await generateCustomId({ entityTybe: "projects", prisma: tx }));
@@ -380,7 +446,7 @@ export const registerProject = async (req, res) => {
         await tx.projectServiceLink.deleteMany({ where: { projectId: id } });
         if (!existing.isDraft) {
           // Keep historical tasks. New generation only appends when explicitly requested.
-        } else {
+        } else if (!tasks.length) {
           await tx.task.deleteMany({ where: { projectId: id } });
         }
       }
@@ -442,13 +508,14 @@ export const registerProject = async (req, res) => {
       }
 
       const editingSaved = Boolean(existing && !existing.isDraft && !data.regenerateTasks);
-      const shouldGenerate = !isDraft && !editingSaved;
+      const upsertDraftTasks = Boolean(isDraft && tasks.length);
+      const shouldGenerate = (!isDraft && !editingSaved) || upsertDraftTasks;
 
       async function createProjectTask(task) {
         const taskId = await generateCustomId({ entityTybe: "tasks", prisma: tx });
         const assigneeId = task.assigneeId || fallbackAssignee;
         if (!assigneeId) return;
-        const fields = projectTaskFields(task, assigneeId, project.id, cycleId, subIdByKey);
+        const fields = projectTaskFields(task, assigneeId, project.id, cycleId, subIdByKey, companyWorkingHours);
         const initial = initialNewProjectTaskData(task, fields, new Date());
         await tx.task.create({
           data: {
@@ -462,7 +529,7 @@ export const registerProject = async (req, res) => {
         });
       }
 
-      if (editingSaved) {
+      if (editingSaved || upsertDraftTasks) {
         for (const task of tasks) {
           const assigneeId = task.assigneeId || fallbackAssignee;
           if (!assigneeId) continue;
@@ -475,7 +542,7 @@ export const registerProject = async (req, res) => {
           }
           const previousFeatures = current.features && typeof current.features === "object" ? current.features : {};
           const keptCycleId = previousFeatures.cycleId || cycleId;
-          const nextFields = projectTaskFields(task, assigneeId, project.id, keptCycleId, subIdByKey);
+          const nextFields = projectTaskFields(task, assigneeId, project.id, keptCycleId, subIdByKey, companyWorkingHours);
           const mergedFeatures = mergeScheduleChange(previousFeatures, nextFields.features, current.status);
           const scheduleUnchanged =
             task.id && savedSchedules.get(String(task.id)) === scheduleSignature(task);
@@ -507,10 +574,21 @@ export const registerProject = async (req, res) => {
             },
           });
         }
-      } else if (shouldGenerate) {
+      } else if (shouldGenerate && !upsertDraftTasks) {
         for (const task of tasks) {
           await createProjectTask(task);
         }
+      }
+
+      if (data.schedule && typeof data.schedule === "object") {
+        const scheduleConfig = {
+          ...data.schedule,
+          subSchedules: remapSubScheduleKeys(data.schedule.subSchedules, subIdByKey),
+        };
+        await tx.project.update({
+          where: { id: project.id },
+          data: { scheduleConfig },
+        });
       }
 
       return project;

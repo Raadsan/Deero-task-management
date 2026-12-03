@@ -20,6 +20,7 @@ import {
   isScheduleManager,
 } from "@/lib/scheduled-task-window";
 import { useNow } from "@/lib/use-now";
+import { taskAssigneeId } from "@/lib/task-review";
 import { resolveTaskDisplayStatus } from "@/lib/utils";
 import { useState } from "react";
 import toast from "react-hot-toast";
@@ -30,6 +31,9 @@ type HoldTask = {
   status?: string;
   progress?: number | null;
   features?: unknown;
+  assgineeId?: string;
+  assignedToId?: string;
+  assignedTo?: { id?: string };
 };
 
 function clockLabel(value: string) {
@@ -62,12 +66,16 @@ export default function TaskHoldPanel({ task }: { task: HoldTask }) {
   const { data: backendSession } = useSWR("hold-actor-session", getBackendSessionClient);
   const clientRole = (session.data?.user as { role?: string } | undefined)?.role;
   const backendRole = backendSession?.data?.user?.role;
+  const userId =
+    backendSession?.data?.user?.id
+    ?? (session.data?.user as { id?: string } | undefined)?.id;
   const canManage = isScheduleManager(backendRole) || isScheduleManager(clientRole);
+  const isAssignee = Boolean(userId && taskAssigneeId(task) === String(userId));
   const hold = holdSnapshot(task.features, now);
   const statusKey = resolveTaskDisplayStatus(task, undefined, now).toLowerCase().replace(/\s+/g, "_");
   const onHold = statusKey === "on_hold" && hold.active;
-  const showResume = canManage && onHold;
-  const showHoldButton = canManage && statusKey === "in_progress" && !onHold;
+  const showResume = (canManage || isAssignee) && onHold;
+  const showHoldButton = (canManage || isAssignee) && statusKey === "in_progress" && !onHold;
   const finishedHolds = hold.history.filter((event) => event.action === "RESUME" || Boolean(event.resumeAt));
   const historyRows = onHold ? finishedHolds : (finishedHolds.length ? finishedHolds : hold.history);
   const showCard = onHold || hold.history.length > 0;
@@ -169,7 +177,9 @@ export default function TaskHoldPanel({ task }: { task: HoldTask }) {
         <DialogContent className="border-zinc-200 bg-white sm:max-w-md">
           <DialogHeader>
             <DialogTitle>Put this task on hold?</DialogTitle>
-            <DialogDescription>Progress stays as it is. The employee cannot update it until you resume the task.</DialogDescription>
+            <DialogDescription>
+              Progress stays as it is. Updates are locked until the task is resumed.
+            </DialogDescription>
           </DialogHeader>
           <textarea
             className="min-h-24 w-full rounded-md border border-zinc-200 px-3 py-2 text-sm outline-none focus:border-primary"

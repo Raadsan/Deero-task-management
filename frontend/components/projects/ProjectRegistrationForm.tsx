@@ -5,23 +5,47 @@ import { getAllContracts } from "@/lib/apis/contractApi";
 import { getAllClientsClient, getAllUsersClient } from "@/lib/apis/readApi";
 import { getAllServices } from "@/lib/apis/serviceApi";
 import { getProjectById, registerProject, ProjectRecord } from "@/lib/apis/projectApi";
-import { buildMonthlyCycles, contractDate, contractProjectType, openingCycle } from "@/lib/project-cycles";
+import {
+  buildMonthlyCycles,
+  contractDate,
+  contractProjectType,
+  normalizeCalendarIsoDate,
+  openingCycle,
+} from "@/lib/project-cycles";
 import { PROJECT_STATUS_OPTIONS, PROJECT_TYPE_OPTIONS } from "@/lib/project-options";
 import { SWR_CACH_KEYS } from "@/lib/constants";
 import { btnFormCancel, btnFormSubmit } from "@/lib/dashboard-ui";
 import ProjectSchedulePlanner from "@/components/projects/ProjectSchedulePlanner";
 import {
+  alignOrphanSubScheduleKeys,
+  buildSubSchedulesPayload,
+  defaultSubScheduleFields,
+  resolveSubScheduleForEdit,
   DraftService,
   DraftTask,
+  effectiveDurationMode,
+  formatDurationLabel,
+  isTaskScheduleComplete,
+  mergeDraftTaskSchedules,
+  mergePlannerTaskUpdates,
+  normalizeScheduledDateIso,
+  parseWorkingHoursWindow,
   projectTaskOverlapWarning,
+  snapshotDraftTaskSchedules,
+  subForTask,
   syncDraftTasks,
+  taskNeedsTimeSlot,
   tasksMatch,
+  type DraftTaskScheduleSnapshot,
+  type SubScheduleConfig,
 } from "@/lib/project-schedule";
 import {
   DEFAULT_COMPANY_WORKING_DAYS,
   FRIDAY_NON_WORKING_DAY_MESSAGE,
   isFridayIsoDate,
   normalizeCompanyWorkingDays,
+  SELECTABLE_WORKING_DAY_INDICES,
+  WEEKDAY_SHORT,
 } from "@/lib/company-working-days";
 import {
   changedScheduleError,
@@ -40,6 +64,55 @@ const TABS = ["Project", "Services", "Schedule", "Tasks", "Review"];
 
 const fieldClass =
   "h-10 w-full rounded-md border border-zinc-200 bg-white px-3 text-sm outline-none focus:border-primary";
+
+/** Text numeric qty: clear field, type a new value, no number-input scroll or stuck leading zero. */
+function SubQuantityInput({
+  value,
+  className,
+  onCommit,
+}: {
+  value: number;
+  className: string;
+  onCommit: (quantity: number) => void;
+}) {
+  const [text, setText] = useState(String(value));
+  const [editing, setEditing] = useState(false);
+
+  useEffect(() => {
+    if (!editing) setText(String(value));
+  }, [value, editing]);
+
+  return (
+    <input
+      className={className}
+      type="text"
+      inputMode="numeric"
+      pattern="[0-9]*"
+      autoComplete="off"
+      aria-label="Quantity"
+      value={editing ? text : String(value)}
+      onFocus={(event) => {
+        setEditing(true);
+        setText(String(value));
+        event.target.select();
+      }}
+      onChange={(event) => {
+        const next = event.target.value.replace(/\D/g, "");
+        setText(next);
+        if (!next) return;
+        const parsed = parseInt(next, 10);
+        if (Number.isFinite(parsed) && parsed >= 1) onCommit(parsed);
+      }}
+      onBlur={() => {
+        setEditing(false);
+        const parsed = parseInt(text, 10);
+        const quantity = Number.isFinite(parsed) && parsed >= 1 ? parsed : Math.max(1, value);
+        onCommit(quantity);
+        setText(String(quantity));
+      }}
+    />
+  );
+}
 
 /** Same calendar day next month. 2026-11-11 becomes 2026-12-11. */
 function addOneMonth(isoDate: string) {
@@ -62,9 +135,10 @@ type Props = {
 };
 
 function dateInputValue(value?: string | null) {
-  if (!value) return "";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value).slice(0, 10);
+  const normalized = normalizeCalendarIsoDate(value);
+  if (normalized) return normalized;
+  const date = new Date(String(value || ""));
+  if (Number.isNaN(date.getTime())) return "";
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
   return `${date.getFullYear()}-${month}-${day}`;
@@ -163,6 +237,21 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
   });
   const namedTasks = syncDraftTasks(draftServices, tasks);
 
+  function handleTasksChange(next: DraftTask[]) {
+    setTasks((current) => mergePlannerTaskUpdates(draftServices, current, next));
+  }
+
+  function patchNamedTask(clientKey: string, patch: Partial<DraftTask>) {
+    setTasks((current) => {
+      const synced = syncDraftTasks(draftServices, current);
+      return mergePlannerTaskUpdates(
+        draftServices,
+        current,
+        synced.map((task) => (task.clientKey === clientKey ? { ...task, ...patch } : task)),
+      );
+    });
+  }
+
   function toggleService(serviceId: string) {
     setSelectedServices((current) =>
       current.includes(serviceId) ? current.filter((id) => id !== serviceId) : [...current, serviceId],
@@ -181,6 +270,7 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
                 unit: "Items",
                 targetQuantity: 1,
                 assigneeId: "",
+                ...defaultSubScheduleFields(),
               },
             ],
           },
@@ -188,10 +278,21 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
   }
 
   function updateSub(serviceId: string, index: number, patch: Partial<DraftService["subServices"][number]>) {
-    setSubs((current) => ({
-      ...current,
-      [serviceId]: (current[serviceId] ?? []).map((sub, i) => (i === index ? { ...sub, ...patch } : sub)),
-    }));
+    let subKey = "";
+    setSubs((current) => {
+      const row = current[serviceId]?.[index];
+      subKey = row?.clientKey || "";
+      return {
+        ...current,
+        [serviceId]: (current[serviceId] ?? []).map((sub, i) => (i === index ? { ...sub, ...patch } : sub)),
+      };
+    });
+    if (patch.assigneeId !== undefined && subKey) {
+      const assigneeId = String(patch.assigneeId || "");
+      setTasks((current) =>
+        current.map((task) => (task.subServiceKey === subKey ? { ...task, assigneeId } : task)),
+      );
+    }
   }
 
   function removeSub(serviceId: string, index: number) {
@@ -214,6 +315,7 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
           unit: "Items",
           targetQuantity: 1,
           assigneeId: "",
+          ...defaultSubScheduleFields(),
         },
       ],
     }));
@@ -225,7 +327,18 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
         service.serviceId,
         service.serviceName,
         ...service.subServices.map((sub) =>
-          [sub.clientKey, sub.name, sub.description, sub.quantity, sub.assigneeId].join("|"),
+          [
+            sub.clientKey,
+            sub.name,
+            sub.description,
+            sub.quantity,
+            sub.assigneeId,
+            sub.scheduleMode,
+            sub.durationMode,
+            (sub.weeklyWeekdays || []).join(","),
+            JSON.stringify(sub.weeklyWeekdayTimes || {}),
+            sub.estimatedDurationMinutes,
+          ].join("|"),
         ),
       ].join(";"),
     )
@@ -256,7 +369,20 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
         workingDays?: number[];
         hours?: string;
         notes?: string;
+        subSchedules?: Record<string, SubScheduleConfig>;
+        draftTaskSchedules?: DraftTaskScheduleSnapshot[];
       };
+      const subSchedulesRaw = (schedule.subSchedules ?? {}) as Record<string, SubScheduleConfig>;
+      const draftTaskSchedules = schedule.draftTaskSchedules;
+      const projectTasks = project.tasks ?? [];
+      const catalogSubs = (project.serviceLinks ?? []).flatMap((link) =>
+        (link.subServices ?? []).map((sub) => ({
+          id: sub.id,
+          name: sub.name,
+          serviceId: link.service?.id || "",
+        })),
+      );
+      const subSchedules = alignOrphanSubScheduleKeys(subSchedulesRaw, catalogSubs);
       const nextSubs: Record<string, DraftService["subServices"]> = {};
       const nextTasks: DraftTask[] = [];
       for (const link of project.serviceLinks ?? []) {
@@ -264,6 +390,7 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
         if (!serviceId) continue;
         nextSubs[serviceId] = [];
         for (const sub of link.subServices ?? []) {
+          const subSchedule = resolveSubScheduleForEdit(sub.id, subSchedules, projectTasks);
           nextSubs[serviceId].push({
             clientKey: sub.id,
             name: sub.name,
@@ -272,12 +399,20 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
             unit: sub.unit || "Items",
             targetQuantity: sub.targetQuantity || sub.quantity,
             assigneeId: sub.assigneeId || "",
+            scheduleMode: subSchedule.scheduleMode ?? "specific",
+            durationMode: subSchedule.durationMode ?? "time_slot",
+            weeklyWeekdays: subSchedule.weeklyWeekdays ?? [],
+            weeklyWeekdayTimes: subSchedule.weeklyWeekdayTimes ?? {},
+            estimatedDurationMinutes: subSchedule.estimatedDurationMinutes ?? 60,
           });
-          const related = (project.tasks ?? [])
+          const related = projectTasks
             .filter((task) => String(task.features?.subServiceId || "") === sub.id && !task.features?.isExtra)
             .sort((left, right) => left.description.localeCompare(right.description));
           related.forEach((task, index) => {
             const features = task.features ?? {};
+            const durationMode = String(features.durationMode || subSchedule.durationMode || "time_slot").toLowerCase() === "duration"
+              ? "duration"
+              : "time_slot";
             nextTasks.push({
               id: task.id,
               clientKey: `${sub.id}-${index + 1}`,
@@ -288,18 +423,26 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
               subServiceName: sub.name,
               subServiceKey: sub.id,
               assigneeId: task.assgineeId || sub.assigneeId || "",
-              scheduledDate: String(features.scheduledDate || dateInputValue(task.startDate) || ""),
-              startTime: String(features.startTime || ""),
-              endTime: String(features.endTime || ""),
+              scheduledDate: normalizeScheduledDateIso(String(features.scheduledDate || dateInputValue(task.startDate) || "")),
+              startTime: durationMode === "duration" ? "" : String(features.startTime || ""),
+              endTime: durationMode === "duration" ? "" : String(features.endTime || ""),
               notes: String(features.scheduleNotes || ""),
               priority: String(features.priorityLabel || task.priority || "medium"),
               status: String(features.projectStatus || "PENDING"),
+              durationMode,
+              scheduleMode: String(features.scheduleMode || subSchedule.scheduleMode || "specific").toLowerCase() === "weekly_recurring"
+                ? "weekly_recurring"
+                : "specific",
+              estimatedDurationMinutes: Number(features.estimatedDurationMinutes) || subSchedule.estimatedDurationMinutes,
             });
           });
           const extras = (project.tasks ?? [])
             .filter((task) => String(task.features?.subServiceId || "") === sub.id && task.features?.isExtra);
           extras.forEach((task) => {
             const features = task.features ?? {};
+            const extraDurationMode = String(features.durationMode || subSchedule.durationMode || "time_slot").toLowerCase() === "duration"
+              ? "duration"
+              : "time_slot";
             nextTasks.push({
               id: task.id,
               clientKey: `${sub.id}-extra-${task.id}`,
@@ -310,13 +453,18 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
               subServiceName: sub.name,
               subServiceKey: sub.id,
               assigneeId: task.assgineeId || "",
-              scheduledDate: String(features.scheduledDate || ""),
-              startTime: String(features.startTime || ""),
-              endTime: String(features.endTime || ""),
+              scheduledDate: normalizeScheduledDateIso(String(features.scheduledDate || "")),
+              startTime: extraDurationMode === "duration" ? "" : String(features.startTime || ""),
+              endTime: extraDurationMode === "duration" ? "" : String(features.endTime || ""),
               notes: String(features.scheduleNotes || ""),
               priority: String(features.priorityLabel || task.priority || "medium"),
               status: String(features.projectStatus || "PENDING"),
               isExtra: true,
+              durationMode: extraDurationMode,
+              scheduleMode: String(features.scheduleMode || subSchedule.scheduleMode || "specific").toLowerCase() === "weekly_recurring"
+                ? "weekly_recurring"
+                : "specific",
+              estimatedDurationMinutes: Number(features.estimatedDurationMinutes) || subSchedule.estimatedDurationMinutes,
             });
           });
         }
@@ -349,7 +497,27 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
         if (task.id) signatures[task.id] = scheduleSignature(task);
       }
       setOriginalSchedules(signatures);
-      setTasks(nextTasks);
+      const isProjectDraft = Boolean(project.isDraft || project.lifecycleStatus === "DRAFT");
+      const withDraftSchedules =
+        isProjectDraft && draftTaskSchedules?.length
+          ? mergeDraftTaskSchedules(
+              nextTasks.length
+                ? nextTasks
+                : syncDraftTasks(
+                    Object.keys(nextSubs).map((serviceId) => {
+                      const service = (project.serviceLinks ?? []).find((link) => link.service?.id === serviceId);
+                      return {
+                        serviceId,
+                        serviceName: service?.service?.serviceName || "Service",
+                        subServices: nextSubs[serviceId] ?? [],
+                      };
+                    }),
+                    [],
+                  ),
+              draftTaskSchedules,
+            )
+          : nextTasks;
+      setTasks(withDraftSchedules);
       setHydrated(true);
       setLoadingProject(false);
     });
@@ -366,6 +534,9 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
     : monthly
       ? (previewCycles[0]?.endDate || "")
       : endDate;
+  const contractPeriodEnd = endless
+    ? ""
+    : (endDate || previewCycles[previewCycles.length - 1]?.endDate || scheduleEnd || "");
 
   function tasksWithPendingExtras(current: DraftTask[], strict: boolean) {
     const kept = current.filter((task) => !task.pendingExtra);
@@ -489,6 +660,18 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
       setTab(2);
       return;
     }
+    const incompleteSchedule = !isDraft
+      ? tasksToSave.find((task) => task.scheduledDate && !isTaskScheduleComplete(task, subForTask(draftServices, task)))
+      : undefined;
+    if (incompleteSchedule) {
+      const sub = subForTask(draftServices, incompleteSchedule);
+      const message = taskNeedsTimeSlot(incompleteSchedule, sub)
+        ? "Start and end times are required when a date is set"
+        : "Estimated duration is required when a date is set";
+      toast.error(`${incompleteSchedule.name}: ${message}`);
+      setTab(2);
+      return;
+    }
     if (!isDraft && billingMode === "ONE_TIME" && !endless && (!startDate || !endDate)) {
       toast.error("Start and end dates are required for a one-time project");
       setTab(0);
@@ -511,6 +694,18 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
         : endless
           ? null
           : endDate || null;
+    const normalizedTasks = tasksToSave.map((task) => {
+      const sub = subForTask(draftServices, task);
+      const durationMode = effectiveDurationMode(task, sub);
+      return {
+        ...task,
+        scheduleMode: sub?.scheduleMode || task.scheduleMode || "specific",
+        durationMode,
+        estimatedDurationMinutes: task.estimatedDurationMinutes ?? sub?.estimatedDurationMinutes,
+        ...(durationMode === "duration" ? { startTime: "", endTime: "" } : {}),
+      };
+    });
+
     setSaving(true);
     const result = await registerProject({
       id: projectId,
@@ -531,8 +726,10 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
         hours,
         notes,
         holidays: [],
+        subSchedules: buildSubSchedulesPayload(draftServices),
+        ...(isDraft ? { draftTaskSchedules: snapshotDraftTaskSchedules(normalizedTasks) } : {}),
       },
-      tasks: isDraft ? [] : tasksToSave,
+      tasks: normalizedTasks,
     });
     setSaving(false);
     if (!result.success) {
@@ -731,7 +928,13 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
                     <div className="grid gap-2 sm:grid-cols-3">
                       <input className={fieldClass} placeholder="Sub service name" value={sub.name} onChange={(e) => updateSub(service.serviceId, index, { name: e.target.value })} />
                       <input className={fieldClass} placeholder="Unit" value={sub.unit} onChange={(e) => updateSub(service.serviceId, index, { unit: e.target.value })} />
-                      <input className={fieldClass} type="number" min={1} value={sub.quantity} onChange={(e) => updateSub(service.serviceId, index, { quantity: Number(e.target.value), targetQuantity: Number(e.target.value) })} />
+                      <SubQuantityInput
+                        className={fieldClass}
+                        value={Math.max(1, Number(sub.quantity) || 1)}
+                        onCommit={(quantity) =>
+                          updateSub(service.serviceId, index, { quantity, targetQuantity: quantity })
+                        }
+                      />
                       <input className={cn(fieldClass, "sm:col-span-2")} placeholder="Description" value={sub.description} onChange={(e) => updateSub(service.serviceId, index, { description: e.target.value })} />
                       <select className={fieldClass} value={sub.assigneeId} onChange={(e) => updateSub(service.serviceId, index, { assigneeId: e.target.value })}>
                         <option value="">Default employee</option>
@@ -739,6 +942,175 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
                           <option key={person.id} value={person.id}>{person.name}</option>
                         ))}
                       </select>
+                    </div>
+                    <div className="mt-3 grid gap-2 border-t border-zinc-100 pt-3 sm:grid-cols-2">
+                      <label className="text-sm text-zinc-600">
+                        Scheduling method
+                        <select
+                          className={cn(fieldClass, "mt-1")}
+                          value={sub.scheduleMode || "specific"}
+                          onChange={(event) =>
+                            updateSub(service.serviceId, index, {
+                              scheduleMode: event.target.value as DraftService["subServices"][number]["scheduleMode"],
+                            })
+                          }
+                        >
+                          <option value="specific">Specific dates</option>
+                          <option value="weekly_recurring">Recurring weekdays</option>
+                        </select>
+                      </label>
+                      <label className="text-sm text-zinc-600">
+                        Duration method
+                        <select
+                          className={cn(fieldClass, "mt-1")}
+                          value={sub.durationMode || "time_slot"}
+                          onChange={(event) => {
+                            const durationMode = event.target.value as DraftService["subServices"][number]["durationMode"];
+                            updateSub(service.serviceId, index, {
+                              durationMode,
+                              ...(durationMode === "duration" ? { estimatedDurationMinutes: sub.estimatedDurationMinutes ?? 60 } : {}),
+                            });
+                            setTasks((current) =>
+                              current.map((task) =>
+                                task.subServiceKey === sub.clientKey
+                                  ? {
+                                      ...task,
+                                      durationMode,
+                                      ...(durationMode === "duration"
+                                        ? { startTime: "", endTime: "", estimatedDurationMinutes: sub.estimatedDurationMinutes ?? task.estimatedDurationMinutes ?? 60 }
+                                        : {}),
+                                    }
+                                  : task,
+                              ),
+                            );
+                          }}
+                        >
+                          <option value="time_slot">Start &amp; end time</option>
+                          <option value="duration">Estimated duration</option>
+                        </select>
+                      </label>
+                      {sub.scheduleMode === "weekly_recurring" ? (
+                        <div className="sm:col-span-2">
+                          <p className="mb-1.5 text-xs text-zinc-500">Recurring weekdays (Friday is always off)</p>
+                          <div className="flex flex-wrap gap-2">
+                            {SELECTABLE_WORKING_DAY_INDICES.map((dayIndex) => {
+                              const selected = (sub.weeklyWeekdays || []).includes(dayIndex);
+                              const defaultWindow = parseWorkingHoursWindow(hours);
+                              return (
+                                <button
+                                  key={dayIndex}
+                                  type="button"
+                                  onClick={() => {
+                                    const current = sub.weeklyWeekdays || [];
+                                    const times = { ...(sub.weeklyWeekdayTimes || {}) };
+                                    if (selected) {
+                                      delete times[String(dayIndex)];
+                                      updateSub(service.serviceId, index, {
+                                        weeklyWeekdays: current.filter((value) => value !== dayIndex),
+                                        weeklyWeekdayTimes: times,
+                                      });
+                                      return;
+                                    }
+                                    if (!times[String(dayIndex)]) {
+                                      times[String(dayIndex)] = {
+                                        startTime: defaultWindow.start,
+                                        endTime: defaultWindow.end,
+                                      };
+                                    }
+                                    updateSub(service.serviceId, index, {
+                                      weeklyWeekdays: [...current, dayIndex].sort((a, b) => a - b),
+                                      weeklyWeekdayTimes: times,
+                                    });
+                                  }}
+                                  className={cn(
+                                    "rounded-md border px-3 py-1 text-sm",
+                                    selected ? "border-primary bg-primary text-white" : "border-zinc-200",
+                                  )}
+                                >
+                                  {WEEKDAY_SHORT[dayIndex]}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          {sub.durationMode === "time_slot" && (sub.weeklyWeekdays || []).length > 0 ? (
+                            <div className="mt-3 space-y-2">
+                              <p className="text-xs text-zinc-500">Start &amp; end time per selected weekday (applied when you generate dates)</p>
+                              {(sub.weeklyWeekdays || []).map((dayIndex) => {
+                                const key = String(dayIndex);
+                                const defaultWindow = parseWorkingHoursWindow(hours);
+                                const slot = (sub.weeklyWeekdayTimes || {})[key] || {
+                                  startTime: defaultWindow.start,
+                                  endTime: defaultWindow.end,
+                                };
+                                return (
+                                  <div
+                                    key={dayIndex}
+                                    className="grid items-end gap-2 rounded-md border border-zinc-100 px-3 py-2 sm:grid-cols-[80px_1fr_1fr]"
+                                  >
+                                    <span className="text-sm font-medium text-zinc-700">{WEEKDAY_SHORT[dayIndex]}</span>
+                                    <label className="text-xs text-zinc-500">
+                                      Start time
+                                      <input
+                                        type="time"
+                                        className={cn(fieldClass, "mt-1")}
+                                        value={slot.startTime || ""}
+                                        onChange={(event) => {
+                                          const weeklyWeekdayTimes = {
+                                            ...(sub.weeklyWeekdayTimes || {}),
+                                            [key]: {
+                                              startTime: event.target.value,
+                                              endTime: (sub.weeklyWeekdayTimes || {})[key]?.endTime || parseWorkingHoursWindow(hours).end,
+                                            },
+                                          };
+                                          updateSub(service.serviceId, index, { weeklyWeekdayTimes });
+                                        }}
+                                      />
+                                    </label>
+                                    <label className="text-xs text-zinc-500">
+                                      End time
+                                      <input
+                                        type="time"
+                                        className={cn(fieldClass, "mt-1")}
+                                        value={slot.endTime || ""}
+                                        onChange={(event) => {
+                                          const weeklyWeekdayTimes = {
+                                            ...(sub.weeklyWeekdayTimes || {}),
+                                            [key]: {
+                                              startTime: (sub.weeklyWeekdayTimes || {})[key]?.startTime || parseWorkingHoursWindow(hours).start,
+                                              endTime: event.target.value,
+                                            },
+                                          };
+                                          updateSub(service.serviceId, index, { weeklyWeekdayTimes });
+                                        }}
+                                      />
+                                    </label>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+                      {sub.durationMode === "duration" ? (
+                        <label className="text-sm text-zinc-600 sm:col-span-2">
+                          Default estimated duration (minutes)
+                          <input
+                            type="number"
+                            min={15}
+                            step={15}
+                            className={cn(fieldClass, "mt-1")}
+                            value={sub.estimatedDurationMinutes ?? 60}
+                            onChange={(event) =>
+                              updateSub(service.serviceId, index, {
+                                estimatedDurationMinutes: Math.max(15, Number(event.target.value) || 60),
+                              })
+                            }
+                          />
+                          <span className="mt-1 block text-xs text-zinc-500">
+                            Display: {formatDurationLabel(sub.estimatedDurationMinutes ?? 60)} · employee may start any time on the scheduled date
+                          </span>
+                        </label>
+                      ) : null}
                     </div>
                     {projectId && savedSubIds.includes(sub.clientKey) ? (
                       <div className="mt-3 border-t border-zinc-100 pt-3">
@@ -799,7 +1171,10 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
             services={draftServices}
             staff={staff}
             startDate={startDate}
-            endDate={scheduleEnd}
+            endDate={contractPeriodEnd || scheduleEnd}
+            generationStart={startDate}
+            generationEnd={contractPeriodEnd}
+            generationCycles={previewCycles}
             monthly={monthly}
             workingDays={workingDays}
             hours={hours}
@@ -807,7 +1182,7 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
             onWorkingDaysChange={(days) => setWorkingDays(normalizeCompanyWorkingDays(days))}
             onHoursChange={setHours}
             onNotesChange={setNotes}
-            onTasksChange={setTasks}
+            onTasksChange={handleTasksChange}
             originalSchedules={originalSchedules}
           />
         )}
@@ -825,13 +1200,18 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
                       <th className="py-2">Task</th>
                       <th>Employee</th>
                       <th>Scheduled date</th>
-                      <th>Start time</th>
-                      <th>End time</th>
+                      <th>Time / duration</th>
                       <th>Priority</th>
                     </tr>
                   </thead>
                   <tbody>
                     {namedTasks.map((task) => {
+                      const sub = subForTask(draftServices, task);
+                      const needsSlot = taskNeedsTimeSlot(task, sub);
+                      const overlapTasks = namedTasks.map((entry) => ({
+                        ...entry,
+                        durationMode: effectiveDurationMode(entry, subForTask(draftServices, entry)),
+                      }));
                       return (
                         <tr key={task.clientKey} className="border-t border-zinc-100">
                           <td className="py-2 pr-2">
@@ -839,15 +1219,20 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
                             <div className="text-xs text-zinc-400">{task.serviceName} · {task.subServiceName}</div>
                           </td>
                           <td className="pr-2">
-                            <select className={fieldClass} value={task.assigneeId} onChange={(e) => setTasks((current) => current.map((item) => item.clientKey === task.clientKey ? { ...item, assigneeId: e.target.value } : item))}>
+                            <select className={fieldClass} value={task.assigneeId} onChange={(e) => patchNamedTask(task.clientKey, { assigneeId: e.target.value })}>
                               <option value="">Unassigned</option>
                               {staff.map((person) => (
                                 <option key={person.id} value={person.id}>{person.name}</option>
                               ))}
                             </select>
-                            {task.startTime && task.endTime && task.endTime <= task.startTime ? <p className="text-xs text-amber-600">End time must be later than the start time</p> : null}
+                            {needsSlot && task.startTime && task.endTime && task.endTime <= task.startTime ? (
+                              <p className="text-xs text-amber-600">End time must be later than the start time</p>
+                            ) : null}
                             {(() => {
-                              const overlapWarning = projectTaskOverlapWarning(task, namedTasks);
+                              const overlapWarning = projectTaskOverlapWarning(
+                                { ...task, durationMode: effectiveDurationMode(task, sub) },
+                                overlapTasks,
+                              );
                               return overlapWarning ? (
                                 <p className="text-xs text-amber-600">{overlapWarning}</p>
                               ) : null;
@@ -864,11 +1249,7 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
                                   toast.error(FRIDAY_NON_WORKING_DAY_MESSAGE);
                                   return;
                                 }
-                                setTasks((current) =>
-                                  current.map((item) =>
-                                    item.clientKey === task.clientKey ? { ...item, scheduledDate: next } : item,
-                                  ),
-                                );
+                                patchNamedTask(task.clientKey, { scheduledDate: next });
                               }}
                             />
                             {changedScheduleError(task, originalSchedules, now, PROJECT_REGISTRATION_SCHEDULE_OPTIONS) ? (
@@ -878,13 +1259,33 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
                             ) : null}
                           </td>
                           <td className="pr-2">
-                            <input type="time" className={fieldClass} value={task.startTime} onChange={(e) => setTasks((current) => current.map((item) => item.clientKey === task.clientKey ? { ...item, startTime: e.target.value } : item))} />
-                          </td>
-                          <td className="pr-2">
-                            <input type="time" className={fieldClass} value={task.endTime} onChange={(e) => setTasks((current) => current.map((item) => item.clientKey === task.clientKey ? { ...item, endTime: e.target.value } : item))} />
+                            {needsSlot ? (
+                              <div className="grid gap-1 sm:grid-cols-2">
+                                <input
+                                  type="time"
+                                  className={fieldClass}
+                                  value={task.startTime}
+                                  onChange={(e) =>
+                                    patchNamedTask(task.clientKey, { startTime: e.target.value })
+                                  }
+                                />
+                                <input
+                                  type="time"
+                                  className={fieldClass}
+                                  value={task.endTime}
+                                  onChange={(e) =>
+                                    patchNamedTask(task.clientKey, { endTime: e.target.value })
+                                  }
+                                />
+                              </div>
+                            ) : (
+                              <span className="text-sm text-zinc-600">
+                                {formatDurationLabel(task.estimatedDurationMinutes ?? sub?.estimatedDurationMinutes)}
+                              </span>
+                            )}
                           </td>
                           <td>
-                            <select className={fieldClass} value={task.priority} onChange={(e) => setTasks((current) => current.map((item) => item.clientKey === task.clientKey ? { ...item, priority: e.target.value } : item))}>
+                            <select className={fieldClass} value={task.priority} onChange={(e) => patchNamedTask(task.clientKey, { priority: e.target.value })}>
                               <option value="low">Low</option>
                               <option value="medium">Medium</option>
                               <option value="high">High</option>
@@ -906,7 +1307,10 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
             <p><strong>{name || "Untitled project"}</strong> · {billingMode === "MONTHLY" ? "Monthly" : "One-Time"}</p>
             <p>Client: {clients.find((client) => client.id === clientId)?.institution || "—"}</p>
             <p>Services: {draftServices.map((service) => service.serviceName).join(", ") || "None"}</p>
-            <p>Tasks to create: {namedTasks.length} · Unscheduled: {namedTasks.filter((task) => !task.scheduledDate).length}</p>
+            <p>
+              Tasks to create: {namedTasks.length} · Incomplete schedule:{" "}
+              {namedTasks.filter((task) => !isTaskScheduleComplete(task, subForTask(draftServices, task))).length}
+            </p>
             <p>Schedule: {startDate || "—"} to {datesFollowContract ? (endDate || (endless ? "Open" : "—")) : (scheduleEnd || (endless ? "Open" : "—"))}</p>
             {monthly && !projectSaved && previewCycles.length > 0 ? <p>Monthly cycles: {previewCycles.length}. Tasks created now belong to {previewCycles[0].label}. Each cycle keeps its own tasks and progress.</p> : null}
             {monthly && projectSaved ? <p>{savedCycleCount} saved monthly cycle{savedCycleCount === 1 ? "" : "s"} stay as they are.</p> : null}
@@ -917,20 +1321,26 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
                     <th className="py-2">Date</th>
                     <th>Task</th>
                     <th>Employee</th>
-                    <th>Start time</th>
-                    <th>End time</th>
+                    <th>Schedule</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {namedTasks.map((task) => (
+                  {namedTasks.map((task) => {
+                    const sub = subForTask(draftServices, task);
+                    const needsSlot = taskNeedsTimeSlot(task, sub);
+                    return (
                     <tr key={task.clientKey} className="border-t border-zinc-100">
                       <td className="py-2">{task.scheduledDate || "Unscheduled"}</td>
                       <td>{task.name}</td>
                       <td>{staff.find((person) => person.id === task.assigneeId)?.name || "Unassigned"}</td>
-                      <td>{task.startTime || "—"}</td>
-                      <td>{task.endTime || "—"}</td>
+                      <td>
+                        {needsSlot
+                          ? `${task.startTime || "—"} – ${task.endTime || "—"}`
+                          : formatDurationLabel(task.estimatedDurationMinutes ?? sub?.estimatedDurationMinutes)}
+                      </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

@@ -20,7 +20,20 @@ import { authClient } from "@/lib/auth-client";
 import { canTransferTaskForUser, originalAssigneeName } from "@/lib/task-transfer";
 import { formatStatusLabel } from "@/lib/dashboard-ui";
 import { getTaskDetailScheduleDisplay } from "@/lib/task-detail-schedule";
-import { formatScheduledTask, getTaskTableLabels, markTaskNotesSeen, resolveTaskDisplayStatus } from "@/lib/utils";
+import {
+  durationTaskActualEnd,
+  durationTaskActualStart,
+  formatDurationExpectedEnd,
+  formatEstimatedMinutesLabel,
+  isDurationBasedProjectTask,
+} from "@/lib/scheduled-task-window";
+import {
+  durationTaskWorkingMinutes,
+  formatScheduledTask,
+  getTaskTableLabels,
+  markTaskNotesSeen,
+  resolveTaskDisplayStatus,
+} from "@/lib/utils";
 import { btnFormSubmit } from "@/lib/dashboard-ui";
 import { Task } from "@/lib/types";
 import {
@@ -287,11 +300,78 @@ export default function TaskViewModal({ open, onOpenChange, task }: Props) {
               }
             />
             {formatScheduledTask(currentTask) ? (
-              <>
-                <InfoItem icon={Calendar} label="Scheduled Date" value={formatScheduledTask(currentTask)?.date || "N/A"} />
-                <InfoItem icon={Clock} label="Start Time" value={String(formatScheduledTask(currentTask)?.time || "").split("–")[0]?.trim() || "N/A"} />
-                <InfoItem icon={Clock} label="End Time" value={String(formatScheduledTask(currentTask)?.time || "").split("–")[1]?.trim() || "N/A"} />
-              </>
+              isDurationBasedProjectTask(currentTask) ? (
+                <>
+                  <InfoItem icon={Calendar} label="Scheduled Date" value={formatScheduledTask(currentTask)?.date || "N/A"} />
+                  <InfoItem
+                    icon={Clock}
+                    label="Estimated Duration"
+                    value={formatEstimatedMinutesLabel(
+                      Number(
+                        currentTask.features
+                        && typeof currentTask.features === "object"
+                        && !Array.isArray(currentTask.features)
+                          ? (currentTask.features as { estimatedDurationMinutes?: number }).estimatedDurationMinutes
+                          : 0,
+                      ),
+                    )}
+                  />
+                  <InfoItem
+                    icon={Clock}
+                    label="Actual Start"
+                    value={
+                      durationTaskActualStart(currentTask.features)
+                        ? new Date(durationTaskActualStart(currentTask.features)).toLocaleString("en-US", {
+                            month: "short",
+                            day: "numeric",
+                            hour: "numeric",
+                            minute: "2-digit",
+                          })
+                        : "Not started"
+                    }
+                  />
+                  <InfoItem
+                    icon={Clock}
+                    label="Expected End"
+                    value={
+                      formatDurationExpectedEnd(currentTask.features) || "—"
+                    }
+                  />
+                  <InfoItem
+                    icon={Clock}
+                    label="Actual Completion"
+                    value={
+                      durationTaskActualEnd(currentTask.features, currentTask.completedAt)
+                        ? new Date(
+                            durationTaskActualEnd(currentTask.features, currentTask.completedAt),
+                          ).toLocaleString("en-US", {
+                            month: "short",
+                            day: "numeric",
+                            hour: "numeric",
+                            minute: "2-digit",
+                          })
+                        : "—"
+                    }
+                  />
+                  <InfoItem
+                    icon={Clock}
+                    label="Actual Working Time"
+                    value={
+                      durationTaskWorkingMinutes(currentTask.features, currentTask.completedAt) != null
+                        ? formatEstimatedMinutesLabel(
+                            durationTaskWorkingMinutes(currentTask.features, currentTask.completedAt),
+                          )
+                        : "—"
+                    }
+                  />
+                </>
+              ) : (
+                <>
+                  <InfoItem icon={Calendar} label="Scheduled Date" value={formatScheduledTask(currentTask)?.date || "N/A"} />
+                  <InfoItem icon={Clock} label="Start Time" value={String(formatScheduledTask(currentTask)?.time || "").split("–")[0]?.trim() || "N/A"} />
+                  <InfoItem icon={Clock} label="End Time" value={String(formatScheduledTask(currentTask)?.time || "").split("–")[1]?.trim() || "N/A"} />
+                </>
+              )
             ) : (
               <InfoItem
                 icon={Calendar}
@@ -310,20 +390,24 @@ export default function TaskViewModal({ open, onOpenChange, task }: Props) {
               />
             )}
             <InfoItem
-              icon={Calendar}
-              label="Original Due Date"
-              value={scheduleDisplay.originalDueDate}
-            />
-            <InfoItem
               icon={Clock}
               label="Extra Time Added"
               value={scheduleDisplay.extraTimeAdded}
             />
-            <InfoItem
-              icon={Calendar}
-              label="Updated Ending Due Date"
-              value={scheduleDisplay.updatedEndingDueDate}
-            />
+            {!isDurationBasedProjectTask(currentTask) ? (
+              <>
+                <InfoItem
+                  icon={Calendar}
+                  label="Original Due Date"
+                  value={scheduleDisplay.originalDueDate}
+                />
+                <InfoItem
+                  icon={Calendar}
+                  label="Updated Ending Due Date"
+                  value={scheduleDisplay.updatedEndingDueDate}
+                />
+              </>
+            ) : null}
           </div>
 
           <InfoItem
@@ -355,6 +439,7 @@ export default function TaskViewModal({ open, onOpenChange, task }: Props) {
 
           <TaskReviewActions
             task={currentTask}
+            actor={actor}
             onDone={async () => {
               await Promise.all([mutate(SWR_CACH_KEYS.tasks.key), mutate(SWR_CACH_KEYS.myTasksList.key)]);
             }}

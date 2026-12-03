@@ -1,34 +1,36 @@
 "use client";
 
 import { approveTask, rejectTask } from "@/lib/apis/taskApi";
+import { getBackendSessionClient } from "@/lib/apis/readApi";
 import { authClient } from "@/lib/auth-client";
 import { btnFormSubmit } from "@/lib/dashboard-ui";
+import { canUserReviewTask, isTaskPendingReview } from "@/lib/task-review";
 import { Task } from "@/lib/types";
 import { useState } from "react";
 import toast from "react-hot-toast";
+import useSWR from "swr";
 
 type Props = {
   task: Task;
+  actor?: { id?: string; name?: string; role?: string | null };
   onDone?: () => void | Promise<void>;
 };
 
-function canReview(role?: string | null, supervisor?: string, userId?: string, userName?: string) {
-  const normalized = String(role || "").toLowerCase().replace(/[_-]+/g, " ").trim();
-  if (normalized === "admin" || normalized === "superadmin" || normalized.includes("manager")) return true;
-  const sup = String(supervisor || "").trim();
-  if (!sup || !userId) return false;
-  return sup === userId || sup === userName;
-}
-
-export default function TaskReviewActions({ task, onDone }: Props) {
+export default function TaskReviewActions({ task, actor: actorProp, onDone }: Props) {
   const session = authClient.useSession();
-  const user = session.data?.user as { id?: string; name?: string; role?: string } | undefined;
+  const { data: backendSession } = useSWR("task-review-actor-session", getBackendSessionClient, {
+    revalidateOnFocus: true,
+  });
+  const user = (actorProp ??
+    backendSession?.data?.user ??
+    session.data?.user) as { id?: string; name?: string; role?: string } | undefined;
+
   const [comments, setComments] = useState("");
   const [extraMinutes, setExtraMinutes] = useState("");
   const [busy, setBusy] = useState<"approve" | "reject" | null>(null);
 
-  if (String(task.status).toLowerCase() !== "pending_review") return null;
-  if (!canReview(user?.role, task.supervisor, user?.id, user?.name)) return null;
+  if (!isTaskPendingReview(task)) return null;
+  if (!canUserReviewTask(task, user)) return null;
 
   async function handleApprove() {
     setBusy("approve");
@@ -73,7 +75,7 @@ export default function TaskReviewActions({ task, onDone }: Props) {
 
   return (
     <div className="rounded-xl border border-sky-200 bg-sky-50/80 p-4 space-y-3">
-      <p className="text-sm font-semibold text-sky-900">Pending review — manager action</p>
+      <p className="text-sm font-semibold text-sky-900">Pending review</p>
       <textarea
         value={comments}
         onChange={(e) => setComments(e.target.value)}

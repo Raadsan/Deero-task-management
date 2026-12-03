@@ -15,6 +15,7 @@ import {
   buildManagementTaskWhere,
   enrichManagementTask,
   filterTasksByManagementStatus,
+  filterTasksByScheduledDateRange,
   managementDisplayStatus,
   managementTaskInclude,
   taskMatchesManagementSearch,
@@ -26,6 +27,8 @@ import {
   appendReviewSubmission,
   assertEmployeeMaySetStatus,
   assertEmployeeMayUpdateProgress,
+  canPutTaskOnHold,
+  canResumeTaskFromHold,
   canReviewTask,
   recordStatusTransition,
   settleReviewSubmission,
@@ -33,7 +36,9 @@ import {
 import {
   appendProgressHistory,
   applyScheduledFeatures,
+  durationTaskActualStart,
   evaluateScheduledTask,
+  isDurationBasedProjectTask,
   isScheduleManager,
   lockHoldFields,
   mergeScheduleChange,
@@ -117,8 +122,13 @@ export const getAllTasks = async (req, res) => {
 
     const statusFilter = String(req.query.status || "all").toLowerCase();
     const search = req.query.search;
+    const scheduledFrom = req.query.scheduledFrom || req.query.scheduled_from || req.query.dateFrom;
+    const scheduledTo = req.query.scheduledTo || req.query.scheduled_to || req.query.dateTo;
     const now = new Date();
     if (hasManagementFilters) {
+      if (scheduledFrom || scheduledTo) {
+        tasks = filterTasksByScheduledDateRange(tasks, scheduledFrom, scheduledTo);
+      }
       if (search) {
         tasks = tasks.filter((task) => taskMatchesManagementSearch(task, search));
       }
@@ -690,7 +700,9 @@ export const updateTask = async (req, res) => {
           ...(shouldCaptureOriginalDeadline
             ? { originalDeadline: t.deadline }
             : {}),
-          ...(scheduledEvaluation.scheduled && scheduledEvaluation.startAt
+          ...(scheduledEvaluation.scheduled
+              && scheduledEvaluation.startAt
+              && !isDurationBasedProjectTask({ ...t, features: workingFeatures })
             ? { startDate: scheduledEvaluation.startAt }
             : startDate !== undefined
               ? { startDate: startDate ? new Date(startDate) : null }
@@ -962,7 +974,12 @@ export const getTasksReport = async (req, res) => {
 
     const statusFilter = String(req.query.status || "all").toLowerCase();
     const search = req.query.search;
+    const scheduledFrom = req.query.scheduledFrom || req.query.scheduled_from || req.query.dateFrom;
+    const scheduledTo = req.query.scheduledTo || req.query.scheduled_to || req.query.dateTo;
     const now = new Date();
+    if (scheduledFrom || scheduledTo) {
+      tasks = filterTasksByScheduledDateRange(tasks, scheduledFrom, scheduledTo);
+    }
     if (search) tasks = tasks.filter((task) => taskMatchesManagementSearch(task, search));
     tasks = filterTasksByManagementStatus(tasks, statusFilter, now);
 
@@ -1026,19 +1043,33 @@ async function applyHoldChange(scope, taskId, change, actor) {
         throw rejected;
       }
       const now = new Date();
-      const evaluation = evaluateScheduledTask({ ...task, features: outcome.features, progress: task.progress }, now);
-      const features = applyScheduledFeatures(outcome.features, evaluation, now);
-      let status = evaluation.status === "on_hold"
+      const nextFeat = objectFeatures(outcome.features) || {};
+      const holding = Boolean(nextFeat.holdActive);
+      const wasHeld = Boolean(objectFeatures(task.features)?.holdActive);
+      const statusForEval = holding
         ? "on_hold"
-        : evaluation.status || task.status;
-      if (evaluation.status !== "on_hold") {
-        const life = evaluateTaskLifecycle({ ...task, features, status: task.status }, now);
-        status = life.persistStatus;
+        : wasHeld
+          ? "in_progress"
+          : task.status;
+      const evaluation = evaluateScheduledTask(
+        { ...task, status: statusForEval, features: outcome.features, progress: task.progress },
+        now,
+      );
+      const features = applyScheduledFeatures(outcome.features, evaluation, now);
+      let status = holding ? "on_hold" : "in_progress";
+      if (!holding) {
+        const life = evaluateTaskLifecycle(
+          { ...task, status: "in_progress", features, progress: task.progress },
+          now,
+        );
+        if (life.persistStatus && life.persistStatus !== "on_hold") {
+          status = life.persistStatus;
+        }
       }
       const nextFeatures = recordStatusTransition(features, task, {
         toStatus: status,
         user: { id: actor?.userId, name: actor?.userName },
-        reason: evaluation.status === "on_hold" ? "Task placed on hold" : "Task resumed from hold",
+        reason: holding ? "Task placed on hold" : "Task resumed from hold",
       });
       return tx.task.update({
         where: { id: task.id },
@@ -1055,12 +1086,74 @@ async function applyHoldChange(scope, taskId, change, actor) {
   }
 }
 
+export const startTask = async (req, res) => {
+  const { id } = req.params;
+  const scope = getScope(req);
+  const userId = scope.user?.id ?? req.session?.user?.id;
+  if (!userId) return res.status(401).json({ success: false, error: "Unauthorized" });
+  const manager = isScheduleManager(scope.user?.role);
+
+  try {
+    const task = await findAccessibleTask(scope, id, { user: true });
+    if (!task) return res.status(404).json({ success: false, error: "Task not found" });
+    if (!isDurationBasedProjectTask(task)) {
+      return res.status(400).json({ success: false, error: "Only estimated-duration project tasks can be started this way." });
+    }
+    if (!manager && task.assgineeId !== userId) {
+      return res.status(403).json({ success: false, error: "Only the assigned employee or a manager can start this task." });
+    }
+    const features = objectFeatures(task.features) || {};
+    if (durationTaskActualStart(features)) {
+      return res.status(400).json({ success: false, error: "This task has already been started." });
+    }
+    if (String(task.status || "").toLowerCase() === "completed") {
+      return res.status(400).json({ success: false, error: "This task is already completed." });
+    }
+    const now = new Date();
+    const nextFeatures = {
+      ...features,
+      actualStartAt: now.toISOString(),
+      projectStatus: "IN_PROGRESS",
+    };
+    const evaluation = evaluateScheduledTask(
+      { ...task, features: nextFeatures, status: "in_progress", progress: Number(task.progress ?? 0) },
+      now,
+    );
+    const updated = await prisma.task.update({
+      where: { id: task.id },
+      data: {
+        status: "in_progress",
+        progress: Number(task.progress ?? 0),
+        features: applyScheduledFeatures(nextFeatures, evaluation, now),
+      },
+      include: {
+        user: { select: { id: true, name: true, portfolioId: true, image: true, jobTitle: true } },
+      },
+    });
+    return res.json({ success: true, data: updated });
+  } catch (error) {
+    console.error("startTask error:", error);
+    return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
 export const holdTask = async (req, res) => {
   const scope = getScope(req);
-  if (!isScheduleManager(scope.user?.role)) {
-    return res.status(403).json({ success: false, error: "Only a manager can put a task on hold" });
-  }
   const actor = holdActor(scope, req);
+  if (!actor.userId) {
+    return res.status(401).json({ success: false, error: "Unauthorized" });
+  }
+  const accessible = await findAccessibleTask(scope, req.params.id, { user: true });
+  if (!accessible) {
+    return res.status(404).json({ success: false, error: "Task not found" });
+  }
+  const role = scope.user?.role ?? req.session?.user?.role;
+  if (!canPutTaskOnHold({ id: actor.userId, role }, accessible)) {
+    return res.status(403).json({
+      success: false,
+      error: "Only a manager or the assigned employee can put this task on hold.",
+    });
+  }
   const result = await applyHoldChange(scope, req.params.id, (task) => putTaskOnHold(task.features, {
     reason: req.body?.reason,
     userId: actor.userId,
@@ -1075,10 +1168,21 @@ export const holdTask = async (req, res) => {
 
 export const resumeTask = async (req, res) => {
   const scope = getScope(req);
-  if (!isScheduleManager(scope.user?.role)) {
-    return res.status(403).json({ success: false, error: "Only a manager can resume a task" });
-  }
   const actor = holdActor(scope, req);
+  if (!actor.userId) {
+    return res.status(401).json({ success: false, error: "Unauthorized" });
+  }
+  const accessible = await findAccessibleTask(scope, req.params.id, { user: true });
+  if (!accessible) {
+    return res.status(404).json({ success: false, error: "Task not found" });
+  }
+  const role = scope.user?.role ?? req.session?.user?.role;
+  if (!canResumeTaskFromHold({ id: actor.userId, role }, accessible)) {
+    return res.status(403).json({
+      success: false,
+      error: "Only a manager or the assigned employee can resume this task.",
+    });
+  }
   const result = await applyHoldChange(scope, req.params.id, (task) => resumeTaskHold(task.features, {
     userId: actor.userId,
     userName: actor.userName,
@@ -1212,12 +1316,20 @@ export const approveTask = async (req, res) => {
     if (settled.error) return res.status(400).json({ success: false, error: settled.error });
 
     const now = new Date();
-    const nextFeatures = recordStatusTransition(settled.features, task, {
+    let nextFeatures = recordStatusTransition(settled.features, task, {
       toStatus: "completed",
       user: { id: actor.id, name: actor.name },
       reason: settled.submission?.notes || "Approved",
       reviewDecision: "approved",
     });
+
+    if (isDurationBasedProjectTask(task)) {
+      const approvedAt = now.toISOString();
+      nextFeatures = {
+        ...(objectFeatures(nextFeatures) || {}),
+        actualCompletedAt: approvedAt,
+      };
+    }
 
     const updated = await prisma.task.update({
       where: { id: task.id },
@@ -1304,23 +1416,36 @@ export const rejectTask = async (req, res) => {
       };
     }
 
-    const life = evaluateTaskLifecycle(
-      {
-        ...task,
-        status: "in_progress",
-        progress: task.progress,
-        extraTimeMinutes: nextExtra,
-        features: nextFeatures,
-      },
-      now,
+    const submissionProgress = Math.min(
+      100,
+      Math.max(0, Number(settled.submission?.progress ?? task.progress ?? 0)),
     );
+
+    const draftForEval = {
+      ...task,
+      status: "in_progress",
+      progress: submissionProgress,
+      extraTimeMinutes: nextExtra,
+      features: nextFeatures,
+    };
+    const evaluation = evaluateScheduledTask(draftForEval, now);
+    let mergedFeatures = applyScheduledFeatures(nextFeatures, {
+      ...evaluation,
+      status: "in_progress",
+      projectStatus: "IN_PROGRESS",
+    }, now);
+    const schedulePayload = { ...(objectFeatures(mergedFeatures) || {}) };
+    delete schedulePayload.actualCompletedAt;
+    mergedFeatures = schedulePayload;
 
     const updated = await prisma.task.update({
       where: { id: task.id },
       data: {
-        status: life.persistStatus,
+        status: "in_progress",
+        progress: submissionProgress,
+        completedAt: null,
         extraTimeMinutes: nextExtra,
-        features: nextFeatures,
+        features: mergedFeatures,
       },
       include: { user: true },
     });

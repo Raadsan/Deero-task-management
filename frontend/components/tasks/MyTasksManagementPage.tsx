@@ -509,17 +509,19 @@ export default function MyTasksManagementPage() {
                                 </span>
                               ) : null}
                             </Button>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              title={progressGate.canUpdateProgress ? "Update progress" : progressGate.reason}
-                              disabled={busy || !progressGate.canUpdateProgress}
-                              onClick={() => openProcessDialog(task)}
-                              className={cn(actionBtnView, !progressGate.canUpdateProgress && "cursor-not-allowed opacity-40")}
-                            >
-                              <Gauge className="size-4" />
-                            </Button>
+                            {!progressGate.canStartTask ? (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                title={progressGate.canUpdateProgress ? "Update progress" : progressGate.reason}
+                                disabled={busy || !progressGate.canUpdateProgress}
+                                onClick={() => openProcessDialog(task)}
+                                className={cn(actionBtnView, !progressGate.canUpdateProgress && "cursor-not-allowed opacity-40")}
+                              >
+                                <Gauge className="size-4" />
+                              </Button>
+                            ) : null}
                           </div>
                         </TableCell>
                       </TableRow>

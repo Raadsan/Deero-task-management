@@ -26,13 +26,24 @@ export async function runTaskStatusMaintenance(prisma = defaultPrisma, { force =
     try {
       const { syncOverdueTasks } = await import("./task-status.js");
       const { syncTaskLifecycleStatuses } = await import("./task-lifecycle.js");
-      const { syncScheduledTaskActivation } = await import("./scheduled-task-window.js");
+      const {
+        repairMiscompletedRejectedTasks,
+        repairTasksStuckOnHoldAfterResume,
+        syncScheduledTaskActivation,
+      } = await import("./scheduled-task-window.js");
 
+      const holdRepaired = await repairTasksStuckOnHoldAfterResume(prisma);
+      const repaired = await repairMiscompletedRejectedTasks(prisma);
       await syncOverdueTasks(prisma);
       const standalone = await syncTaskLifecycleStatuses(prisma);
       const project = await syncScheduledTaskActivation(prisma);
       lastMaintenanceAt = Date.now();
-      return { skipped: false, updated: standalone + project };
+      return {
+        skipped: false,
+        updated: holdRepaired + repaired + standalone + project,
+        repaired,
+        holdRepaired,
+      };
     } catch (error) {
       if (isLockTimeout(error)) {
         console.warn("[task-maintenance] Skipped — database lock timeout (will retry later)");

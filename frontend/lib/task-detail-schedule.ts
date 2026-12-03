@@ -76,7 +76,11 @@ export function taskDetailLatestReason(task: Task): string {
 
   const reviewHistory = Array.isArray(features.reviewHistory) ? features.reviewHistory : [];
   for (const row of reviewHistory) {
-    const text = String((row as { comments?: string }).comments || "").trim();
+    const text = String(
+      (row as { comments?: string; reviewComments?: string }).comments
+        || (row as { reviewComments?: string }).reviewComments
+        || "",
+    ).trim();
     if (text) {
       candidates.push({ at: parseTime((row as { at?: string }).at), text });
     }

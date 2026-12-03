@@ -31,10 +31,44 @@ export function canManageTaskLifecycle(role) {
 
 export function canReviewTask(user, task) {
   if (!user?.id) return false;
+  if (String(task?.status || "").toLowerCase() !== "pending_review") return false;
   if (canManageTaskLifecycle(user.role)) return true;
-  const supervisor = String(task?.supervisor || "").trim();
-  if (!supervisor) return false;
-  return supervisor === user.id || supervisor === user.name;
+  return true;
+}
+
+export function canPutTaskOnHold(user, task) {
+  if (!user?.id) return false;
+  if (canManageTaskLifecycle(user.role)) return true;
+  if (!task?.assgineeId) return false;
+  return String(task.assgineeId) === String(user.id);
+}
+
+export function canResumeTaskFromHold(user, task) {
+  return canPutTaskOnHold(user, task);
+}
+
+/** True when the latest review outcome was rejection (task should not stay completed). */
+export function taskWasRejectedBackToProgress(task) {
+  const base = objectFeatures(task?.features) || {};
+  const subs = Array.isArray(base.reviewSubmissions) ? base.reviewSubmissions : [];
+  if (subs.some((row) => String(row?.decision || "pending").toLowerCase() === "pending")) {
+    return false;
+  }
+  const history = Array.isArray(base.reviewHistory) ? base.reviewHistory : [];
+  if (!history.length) return false;
+  const sorted = [...history].sort(
+    (a, b) => new Date(String(a?.at || 0)).getTime() - new Date(String(b?.at || 0)).getTime(),
+  );
+  const last = sorted[sorted.length - 1];
+  const decision = String(last?.decision || last?.reviewAction || "").toLowerCase();
+  return decision === "rejected" || decision === "reject" || decision.includes("rejected");
+}
+
+export function reopenFeaturesAfterRejection(features) {
+  const next = { ...(objectFeatures(features) || {}) };
+  delete next.actualCompletedAt;
+  next.projectStatus = "IN_PROGRESS";
+  return next;
 }
 
 export function appendStatusHistory(features, entry) {
@@ -109,10 +143,12 @@ export function settleReviewSubmission(features, { decision, reviewerId, reviewe
   const index = subs.findIndex((row) => String(row?.decision || "pending").toLowerCase() === "pending");
   if (index < 0) return { error: "No pending submission to review." };
   const row = subs[index];
+  const reviewedAt = new Date().toISOString();
+  const approved = decision === "approved";
   subs[index] = {
     ...row,
-    decision: decision === "approved" ? "approved" : "rejected",
-    reviewedAt: new Date().toISOString(),
+    decision: approved ? "approved" : "rejected",
+    reviewedAt,
     reviewerId: reviewerId || null,
     reviewerName: reviewerName || "",
     reviewComments: comments || "",
@@ -123,11 +159,19 @@ export function settleReviewSubmission(features, { decision, reviewerId, reviewe
     ...reviews,
     {
       submissionId: row.id,
-      decision: decision === "approved" ? "approved" : "rejected",
+      decision: approved ? "approved" : "rejected",
+      reviewAction: approved ? "Approved" : "Rejected",
       comments: comments || "",
+      reviewComments: comments || "",
       reviewerId: reviewerId || null,
       reviewerName: reviewerName || "",
-      at: new Date().toISOString(),
+      submittedById: row.employeeId || null,
+      submittedByName: row.employeeName || "",
+      submittedAt: row.submittedAt || null,
+      progressAtSubmission: Number(row.progress ?? 0),
+      fromStatus: "pending_review",
+      toStatus: approved ? "completed" : "in_progress",
+      at: reviewedAt,
     },
   ].slice(-100);
   return { features: base, submission: row };

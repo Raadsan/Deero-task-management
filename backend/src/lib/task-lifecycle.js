@@ -1,4 +1,4 @@
-import { evaluateScheduledTask, objectFeatures } from "./scheduled-task-window.js";
+import { evaluateScheduledTask, isTaskHoldActive, objectFeatures } from "./scheduled-task-window.js";
 import { isTaskPastDeadline } from "./task-status.js";
 import { normalizeDbStatus, isTerminalStatus } from "./task-status-workflow.js";
 
@@ -36,7 +36,7 @@ export function evaluateTaskLifecycle(task, now = new Date()) {
 
   const scheduledEval = evaluateScheduledTask(task, moment);
 
-  if (dbStatus === "on_hold" || scheduledEval.onHold || scheduledEval.status === "on_hold") {
+  if (isTaskHoldActive(task?.features) || scheduledEval.onHold || scheduledEval.status === "on_hold") {
     return {
       displayStatus: "on_hold",
       persistStatus: "on_hold",
