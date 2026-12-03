@@ -1,9 +1,13 @@
 import { resolveTaskDisplayStatus } from "@/lib/utils";
 import type { Task } from "@/lib/types";
 
-export function taskAssigneeId(
-  task: Pick<Task, "assignedToId" | "assignedTo"> & { assgineeId?: string },
-) {
+export type TaskAssigneeRef = {
+  assgineeId?: string;
+  assignedToId?: string;
+  assignedTo?: { id?: string | null } | null;
+};
+
+export function taskAssigneeId(task: TaskAssigneeRef) {
   return String(
     task.assgineeId ?? task.assignedToId ?? task.assignedTo?.id ?? "",
   ).trim();
