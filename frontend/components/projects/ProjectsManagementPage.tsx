@@ -50,13 +50,32 @@ const selectClass =
 
 export default function ProjectsManagementPage() {
   const { mutate: globalMutate } = useSWRConfig();
-  const { data: projectsRes, isLoading, mutate } = useSWR(SWR_CACH_KEYS.projects.key, getAllProjects, { refreshInterval: 15000 });
+  const { data: projectsRes, isLoading, mutate } = useSWR(SWR_CACH_KEYS.projects.key, getAllProjects, {
+    refreshInterval: 15000,
+    revalidateOnMount: true,
+    revalidateOnFocus: true,
+    dedupingInterval: 2_000,
+  });
   const now = useNow();
   const { data: summaryRes } = useSWR("project-summary", getProjectSummary);
   const { data: clientsRes } = useSWR("project-clients", getAllClientsClient);
-  const projects = (projectsRes?.success ? projectsRes.data ?? [] : []) as ProjectRecord[];
+  const projects = useMemo(() => {
+    const raw = (projectsRes?.success ? projectsRes.data ?? [] : []) as ProjectRecord[];
+    const seen = new Set<string>();
+    return raw.filter((project) => {
+      const key = String(project.id || project.projectCode || "");
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [projectsRes]);
   const summary = summaryRes?.data;
   const clients = (clientsRes?.data ?? []) as Array<{ id: string; institution?: string }>;
+
+  useEffect(() => {
+    void mutate();
+    void globalMutate("project-summary");
+  }, [mutate, globalMutate]);
 
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");

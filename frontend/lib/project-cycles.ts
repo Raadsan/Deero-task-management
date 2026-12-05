@@ -92,14 +92,18 @@ function clipIsoRange(
   return { start, end };
 }
 
-/** Generate weekly dates for the month shown on the schedule calendar (e.g. December → Mon 7, 14, 21, 28). */
+/**
+ * Date range for weekly task generation on the Schedule tab.
+ * Uses the **calendar month** on screen (e.g. Dec 1–31), clipped to project start/end.
+ * Contract billing cycles (e.g. 15th→14th) are separate — used for invoices/tasks cycleId, not here.
+ */
 export function resolveGenerateRangeForCalendarMonth(
   calendarYear: number,
   calendarMonthIndex: number,
   projectStart: string,
   projectEnd: string,
-  cycles: ProjectCycleRange[],
-  monthly: boolean,
+  _cycles: ProjectCycleRange[],
+  _monthly: boolean,
 ): { start: string; end: string; monthLabel: string } | null {
   const month = calendarMonthBounds(calendarYear, calendarMonthIndex);
   const monthLabel = new Date(calendarYear, calendarMonthIndex, 1).toLocaleString(undefined, {
@@ -108,15 +112,6 @@ export function resolveGenerateRangeForCalendarMonth(
   });
   const pStart = normalizeCalendarIsoDate(projectStart);
   const pEnd = normalizeCalendarIsoDate(projectEnd);
-
-  if (monthly && cycles.length) {
-    const cycle =
-      cycles.find((entry) => month.start <= entry.endDate && month.end >= entry.startDate) ?? null;
-    if (cycle) {
-      const clipped = clipIsoRange(cycle.startDate, cycle.endDate, month.start, month.end);
-      if (clipped) return { ...clipped, monthLabel };
-    }
-  }
 
   if (!pStart) return null;
   const boundEnd = pEnd && pEnd >= pStart ? pEnd : month.end;
