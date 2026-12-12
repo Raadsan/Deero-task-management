@@ -55,7 +55,7 @@ import {
 } from "@/lib/scheduled-task-window";
 import { useNow } from "@/lib/use-now";
 import { cn } from "@/lib/utils";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import { useSWRConfig } from "swr";
 import useSWR from "swr";
@@ -182,6 +182,9 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
   const [pendingExtras, setPendingExtras] = useState<Record<string, { quantity: string; assigneeId: string; reason: string }>>({});
   const [extraRows, setExtraRows] = useState<Array<{ id: string; subServiceId: string; quantity: number; status: string; description?: string | null }>>([]);
   const [savedCycleCount, setSavedCycleCount] = useState(0);
+  const [persistedCycles, setPersistedCycles] = useState<
+    Array<{ id?: string; label: string; startDate: string; endDate: string }>
+  >([]);
   const [projectSaved, setProjectSaved] = useState(false);
 
   const clientContracts = contracts.filter((contract) => contract.clientId === clientId);
@@ -222,6 +225,7 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
     }
     setContractId(nextId);
     if (!next) return;
+    setPersistedCycles([]);
     setBillingMode(contractProjectType(next));
     setStartDate(contractDate(next.startDate));
     setEndDate(next.duration === "ENDLESS" ? "" : contractDate(next.endDate));
@@ -375,6 +379,9 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
       const subSchedulesRaw = (schedule.subSchedules ?? {}) as Record<string, SubScheduleConfig>;
       const draftTaskSchedules = schedule.draftTaskSchedules;
       const projectTasks = project.tasks ?? [];
+      const cycleIndexById = new Map(
+        (project.cycles ?? []).map((cycle, index) => [String(cycle.id), index]),
+      );
       const catalogSubs = (project.serviceLinks ?? []).flatMap((link) =>
         (link.subServices ?? []).map((sub) => ({
           id: sub.id,
@@ -434,6 +441,7 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
                 ? "weekly_recurring"
                 : "specific",
               estimatedDurationMinutes: Number(features.estimatedDurationMinutes) || subSchedule.estimatedDurationMinutes,
+              billingCycleIndex: cycleIndexById.get(String(features.cycleId ?? "")) ?? 0,
             });
           });
           const extras = (project.tasks ?? [])
@@ -476,6 +484,14 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
       setStartDate(dateInputValue(project.startDate));
       setEndDate(dateInputValue(project.dueDate));
       setSavedCycleCount(project.cycles?.length ?? 0);
+      setPersistedCycles(
+        (project.cycles ?? []).map((cycle) => ({
+          id: cycle.id,
+          label: cycle.label,
+          startDate: dateInputValue(cycle.startDate),
+          endDate: dateInputValue(cycle.endDate),
+        })),
+      );
       setProjectSaved(!(project.isDraft || project.lifecycleStatus === "DRAFT"));
       setDescription(project.description || "");
       setLifecycleStatus(project.lifecycleStatus || project.status || "ACTIVE");
@@ -526,14 +542,13 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
     };
   }, [projectId]);
 
-  const previewCycles = monthly && startDate
-    ? (endDate && !endless ? buildMonthlyCycles(startDate, endDate) : openingCycle(startDate))
-    : [];
-  const scheduleEnd = projectSaved
-    ? (endDate || previewCycles[previewCycles.length - 1]?.endDate || "")
-    : monthly
-      ? (previewCycles[0]?.endDate || "")
-      : endDate;
+  const previewCycles = useMemo(() => {
+    if (!monthly || !startDate) return [];
+    if (persistedCycles.length) return persistedCycles;
+    return endDate && !endless ? buildMonthlyCycles(startDate, endDate) : openingCycle(startDate);
+  }, [monthly, startDate, endDate, endless, persistedCycles]);
+  const scheduleEnd =
+    endDate || previewCycles[previewCycles.length - 1]?.endDate || previewCycles[0]?.endDate || "";
   const contractPeriodEnd = endless
     ? ""
     : (endDate || previewCycles[previewCycles.length - 1]?.endDate || scheduleEnd || "");
@@ -838,7 +853,7 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
                 onChange={(e) => setEndDate(e.target.value)}
               />
             </label>
-            {monthly && !projectSaved && previewCycles.length > 0 ? (
+            {monthly && previewCycles.length > 0 ? (
               <div className="sm:col-span-2">
                 <p className="mb-2 text-sm text-zinc-600">Monthly cycles</p>
                 <div className="overflow-x-auto rounded-md border border-zinc-200">

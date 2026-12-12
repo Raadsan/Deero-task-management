@@ -91,6 +91,12 @@ function validateTaskSlot(task) {
   return "";
 }
 
+function resolveTaskCycleId(task, cycleRows, fallbackId) {
+  const idx = Number(task.billingCycleIndex);
+  if (Number.isFinite(idx) && idx >= 0 && cycleRows[idx]?.id) return cycleRows[idx].id;
+  return fallbackId;
+}
+
 function projectTaskFields(task, assigneeId, projectId, cycleId, subIdByKey, companyWorkingHours = "09:00-17:00") {
   return {
     description: task.name || task.description || "Project task",
@@ -477,7 +483,8 @@ export const registerProject = async (req, res) => {
         }
       }
 
-      let cycleId = null;
+      let cycleRows = [];
+      let defaultCycleId = null;
       if (!isDraft && billingMode === "MONTHLY" && data.startDate) {
         const existingCycles = existing
           ? await tx.projectCycle.findMany({
@@ -486,14 +493,14 @@ export const registerProject = async (req, res) => {
             })
           : [];
         if (existingCycles.length) {
-          cycleId = existingCycles[0].id;
+          cycleRows = existingCycles;
         } else {
           const specs = data.contractId && data.endDate
             ? buildMonthlyCycles(data.startDate, data.endDate)
             : firstMonthlyCycle(data.startDate);
           for (const spec of specs) {
             const createdId = await generateCustomId({ entityTybe: "content_cycles", prisma: tx });
-            await tx.projectCycle.create({
+            const row = await tx.projectCycle.create({
               data: {
                 id: createdId,
                 projectId: project.id,
@@ -502,9 +509,10 @@ export const registerProject = async (req, res) => {
                 endDate: new Date(`${spec.endDate}T00:00:00.000Z`),
               },
             });
-            if (!cycleId) cycleId = createdId;
+            cycleRows.push(row);
           }
         }
+        defaultCycleId = cycleRows[0]?.id ?? null;
       }
 
       const editingSaved = Boolean(existing && !existing.isDraft && !data.regenerateTasks);
@@ -515,7 +523,8 @@ export const registerProject = async (req, res) => {
         const taskId = await generateCustomId({ entityTybe: "tasks", prisma: tx });
         const assigneeId = task.assigneeId || fallbackAssignee;
         if (!assigneeId) return;
-        const fields = projectTaskFields(task, assigneeId, project.id, cycleId, subIdByKey, companyWorkingHours);
+        const taskCycleId = resolveTaskCycleId(task, cycleRows, defaultCycleId);
+        const fields = projectTaskFields(task, assigneeId, project.id, taskCycleId, subIdByKey, companyWorkingHours);
         const initial = initialNewProjectTaskData(task, fields, new Date());
         await tx.task.create({
           data: {
@@ -541,7 +550,8 @@ export const registerProject = async (req, res) => {
             continue;
           }
           const previousFeatures = current.features && typeof current.features === "object" ? current.features : {};
-          const keptCycleId = previousFeatures.cycleId || cycleId;
+          const keptCycleId =
+            previousFeatures.cycleId || resolveTaskCycleId(task, cycleRows, defaultCycleId);
           const nextFields = projectTaskFields(task, assigneeId, project.id, keptCycleId, subIdByKey, companyWorkingHours);
           const mergedFeatures = mergeScheduleChange(previousFeatures, nextFields.features, current.status);
           const scheduleUnchanged =

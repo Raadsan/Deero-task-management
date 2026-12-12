@@ -3,12 +3,16 @@ import { twMerge } from "tailwind-merge";
 import { DEEERO_SERVICE_SUBCATEGORIES, ROUTES } from "./constants";
 
 import { v4 as uuid } from "uuid";
+import { normalizeWallClockTime } from "@/lib/standalone-client-schedule";
 import {
+  APP_TIMEZONE,
   durationTaskActualEnd,
   durationTaskActualStart,
+  durationTaskExpectedEndMs,
   evaluateScheduledTask,
   formatEstimatedMinutesLabel,
   isDurationBasedProjectTask,
+  zonedInstant,
 } from "@/lib/scheduled-task-window";
 import { TaskStatus, UserRole } from "./schema";
 import {
@@ -231,10 +235,20 @@ export function formatScheduledTask(task: {
   }
 
   if (isDurationBasedProjectTask({ features: task.features })) {
-    const estimated = formatEstimatedMinutesLabel(Number(features?.estimatedDurationMinutes));
+    const unit = String(features?.durationUnit || "");
+    const value = Number(features?.estimatedDurationValue);
+    const estimated =
+      Number.isFinite(value) && value > 0
+        ? `${value} ${unit === "working_days" ? "working days" : unit === "days" ? "days" : "hours"}`
+        : `Est. ${formatEstimatedMinutesLabel(Number(features?.estimatedDurationMinutes))}`;
     const started = durationTaskActualStart(features);
     const completed = durationTaskActualEnd(features);
-    const actualParts: string[] = [`Est. ${estimated}`];
+    const expectedEndDate = String(features?.expectedEndDate || "").slice(0, 10);
+    const expectedEndTime = String(features?.expectedEndTime || "").slice(0, 5);
+    const actualParts: string[] = [estimated];
+    if (expectedEndDate) {
+      actualParts.push(`Due ${expectedEndDate}${expectedEndTime ? ` ${expectedEndTime}` : ""}`);
+    }
     if (started) {
       actualParts.push(`Started ${new Date(started).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}`);
       const estimatedMinutes = Number(features?.estimatedDurationMinutes) || 0;
@@ -254,10 +268,76 @@ export function formatScheduledTask(task: {
     return { date, time: actualParts.join(" · ") };
   }
 
-  const start = formatClockLabel(String(features?.startTime || ""));
-  const end = formatClockLabel(String(features?.endTime || ""));
-  const time = start && end ? `${start} – ${end}` : start || end || "Time not set";
+  const startHm = normalizeWallClockTime(features?.startTime);
+  let start = "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate) && startHm) {
+    const instant = zonedInstant(rawDate, startHm);
+    start = instant
+      ? instant.toLocaleTimeString("en-US", { timeZone: APP_TIMEZONE, hour: "numeric", minute: "2-digit" })
+      : formatClockLabel(startHm);
+  } else {
+    start = formatClockLabel(startHm || String(features?.startTime || ""));
+  }
+  const expectedEndDateRaw = String(features?.expectedEndDate || features?.endDate || rawDate).slice(0, 10);
+  const endHm = normalizeWallClockTime(features?.expectedEndTime || features?.endTime);
+  let end = "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(expectedEndDateRaw) && endHm) {
+    const instant = zonedInstant(expectedEndDateRaw, endHm);
+    end = instant
+      ? instant.toLocaleTimeString("en-US", { timeZone: APP_TIMEZONE, hour: "numeric", minute: "2-digit" })
+      : formatClockLabel(endHm);
+  } else {
+    end = formatClockLabel(endHm || String(features?.endTime || ""));
+  }
+  let endDateLabel = date;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(expectedEndDateRaw) && expectedEndDateRaw !== rawDate) {
+    const [y, m, d] = expectedEndDateRaw.split("-").map(Number);
+    endDateLabel = new Date(y, m - 1, d).toLocaleDateString("en-US", {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+    });
+  }
+  const time =
+    start && end
+      ? expectedEndDateRaw !== rawDate
+        ? `${start} → ${endDateLabel} ${end}`
+        : `${start} – ${end}`
+      : start || end || "Time not set";
   return { date, time };
+}
+
+export function formatScheduleRemaining(
+  task: { features?: unknown; extraTimeMinutes?: number | null; progress?: number },
+  nowMs: number = Date.now(),
+): string {
+  const features = task.features;
+  const endMs = durationTaskExpectedEndMs(features);
+  if (endMs == null) return "";
+  const extraMs = Math.max(0, Number(task.extraTimeMinutes || 0)) * 60_000;
+  const effectiveEnd = endMs + extraMs;
+  const progress = Number(task.progress ?? 0);
+  if (progress >= 100) return "Completed";
+  const delta = effectiveEnd - nowMs;
+  if (delta < 0) {
+    const late = Math.abs(delta);
+    const hours = Math.floor(late / 3_600_000);
+    const mins = Math.floor((late % 3_600_000) / 60_000);
+    if (hours >= 24) {
+      const days = Math.floor(hours / 24);
+      return `${days} day${days === 1 ? "" : "s"} overdue`;
+    }
+    if (hours > 0) return `${hours}h ${mins}m overdue`;
+    return `${mins}m overdue`;
+  }
+  const hours = Math.floor(delta / 3_600_000);
+  const mins = Math.floor((delta % 3_600_000) / 60_000);
+  if (hours >= 24) {
+    const days = Math.ceil(delta / 86_400_000);
+    return `${days} day${days === 1 ? "" : "s"} remaining`;
+  }
+  if (hours > 0) return `${hours}h ${mins}m remaining`;
+  return `${mins}m remaining`;
 }
 
 export function durationTaskWorkingMinutes(

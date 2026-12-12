@@ -1,4 +1,11 @@
 /** Wall-clock schedule for project tasks. Keep in sync with frontend/lib/scheduled-task-window.ts */
+import {
+  computeExpectedEndForFeatures,
+  plannedStartInstant,
+  resolveEstimatedDuration,
+  formatDurationUnitLabel,
+} from "./task-estimated-duration.js";
+
 export const APP_TIMEZONE = process.env.APP_TIMEZONE || process.env.TZ || "Africa/Mogadishu";
 
 export function isTaskHoldActive(features) {
@@ -54,6 +61,11 @@ export function zonedInstant(dateStr, timeStr, timeZone = APP_TIMEZONE) {
 }
 
 export const PAST_SCHEDULE_MESSAGE = "You cannot schedule a task in the past. Please select a future date and time.";
+
+export const OVERDUE_COMPLETE_HINT =
+  "Past expected end. Update progress and submit for review when work is complete.";
+export const OVERDUE_SUBMIT_HINT =
+  "Progress is at 100%. Submit this task for review to finish.";
 
 export const PROJECT_REGISTRATION_SCHEDULE_OPTIONS = {
   allowHistoricalDates: true,
@@ -117,11 +129,81 @@ export function zonedNowParts(now = new Date(), timeZone = APP_TIMEZONE) {
 }
 
 export function scheduleSignature(task) {
+  const endDate = String(task?.expectedEndDate || task?.endDate || task?.scheduledDate || "").slice(0, 10);
+  const endTime = String(task?.expectedEndTime || task?.endTime || "").slice(0, 5);
   return [
     String(task?.scheduledDate || "").slice(0, 10),
     String(task?.startTime || "").slice(0, 5),
-    String(task?.endTime || "").slice(0, 5),
+    endDate,
+    endTime,
   ].join("|");
+}
+
+export function scheduleRangeError(input) {
+  const startDate = String(input?.scheduledDate || "").slice(0, 10);
+  const endDate = String(input?.expectedEndDate || input?.endDate || startDate).slice(0, 10);
+  const startTime = String(input?.startTime || "").slice(0, 5);
+  const endTime = String(input?.expectedEndTime || input?.endTime || "").slice(0, 5);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate)) return "Start date is required.";
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(endDate)) return "Expected end date is required.";
+  if (!/^\d{2}:\d{2}$/.test(startTime)) return "Start time is required.";
+  if (!/^\d{2}:\d{2}$/.test(endTime)) return "Expected end time is required.";
+  if (endDate < startDate) return "Expected end date cannot be earlier than the start date.";
+  if (endDate === startDate && endTime <= startTime) {
+    return "When the start and expected end are on the same day, expected end time must be later than start time.";
+  }
+  return "";
+}
+
+export function isStandaloneManualStartTask(task) {
+  const features = objectFeatures(task?.features);
+  if (!features?.standaloneClientTask) return false;
+  return !isDurationBasedProjectTask(task);
+}
+
+/** Expected end for standalone (client/general) scheduled tasks — not project registration tasks. */
+export function standaloneExpectedEndInstant(features, occurrence = null) {
+  const f = objectFeatures(features) || {};
+  const endDate = String(
+    f.expectedEndDate
+    || f.endDate
+    || occurrence?.expectedEndDate
+    || occurrence?.scheduledDate
+    || "",
+  ).slice(0, 10);
+  const endTime = String(
+    f.expectedEndTime
+    || f.endTime
+    || occurrence?.expectedEndTime
+    || occurrence?.endTime
+    || "",
+  ).slice(0, 5);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(endDate) || !/^\d{2}:\d{2}$/.test(endTime)) return null;
+  return zonedInstant(endDate, endTime);
+}
+
+/** True when create-time auto-complete should apply (expected end at or before now). */
+export function isStandaloneExpectedEndInPast(features, now = new Date(), occurrence = null) {
+  const durationBased = isDurationBasedProjectTask({ features, durationMode: occurrence?.durationMode });
+  if (durationBased && objectFeatures(features)?.standaloneClientTask) {
+    const expected = computeExpectedEndForFeatures(features);
+    if (expected?.endAt) {
+      const moment = now instanceof Date ? now : new Date(now);
+      return expected.endAt.getTime() <= moment.getTime();
+    }
+  }
+  const end = standaloneExpectedEndInstant(features, occurrence);
+  if (!end) return false;
+  const moment = now instanceof Date ? now : new Date(now);
+  return end.getTime() <= moment.getTime();
+}
+
+export function isGeneralStandaloneDeadlineInPast(deadline, now = new Date()) {
+  if (!deadline) return false;
+  const end = deadline instanceof Date ? deadline : new Date(deadline);
+  if (Number.isNaN(end.getTime())) return false;
+  const moment = now instanceof Date ? now : new Date(now);
+  return end.getTime() <= moment.getTime();
 }
 
 export function parseWorkingHoursWindow(hours) {
@@ -141,11 +223,25 @@ export function isDurationBasedProjectTask(task) {
 
 export function durationTaskActualStart(features) {
   const source = objectFeatures(features);
-  return source?.actualStartAt ? String(source.actualStartAt) : "";
+  if (source?.actualStartAt) return String(source.actualStartAt);
+  if (source?.actualStartedAt) return String(source.actualStartedAt);
+  return "";
 }
 
 export function durationTaskExpectedEndMs(features) {
   const source = objectFeatures(features);
+  if (source?.expectedEndAt) {
+    const ms = new Date(String(source.expectedEndAt)).getTime();
+    if (!Number.isNaN(ms)) return ms;
+  }
+  const endDate = String(source?.expectedEndDate || source?.endDate || "").slice(0, 10);
+  const endTime = String(source?.expectedEndTime || source?.endTime || "").slice(0, 5);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(endDate) && /^\d{2}:\d{2}$/.test(endTime)) {
+    const instant = zonedInstant(endDate, endTime);
+    if (instant) return instant.getTime();
+  }
+  const expected = computeExpectedEndForFeatures(features);
+  if (expected?.endAt) return expected.endAt.getTime();
   if (!source) return null;
   const started = durationTaskActualStart(source);
   const minutes = Math.max(0, Number(source.estimatedDurationMinutes) || 0);
@@ -182,30 +278,51 @@ function formatScheduleDateLabel(dateStr) {
   });
 }
 
-function evaluateDurationProjectTask(task, features, date) {
+function evaluateDurationProjectTask(task, features, date, now = new Date()) {
   const progress = Number(task?.progress ?? 0);
   const dbStatus = String(task?.status || "pending").toLowerCase();
   const actualStart = durationTaskActualStart(features);
-  const estimatedMinutes = Number(features?.estimatedDurationMinutes) || 0;
-  const estLabel = formatEstimatedMinutesLabel(estimatedMinutes);
+  const spec = resolveEstimatedDuration(features);
+  const estLabel = spec
+    ? `${spec.value} ${formatDurationUnitLabel(spec.unit)}`
+    : formatEstimatedMinutesLabel(Number(features?.estimatedDurationMinutes) || 0);
   const startedAt = actualStart ? new Date(actualStart) : null;
+  const plannedStart = plannedStartInstant(features);
   const expectedEnd = durationExpectedEndParts(features);
+  const moment = now instanceof Date ? now : new Date(now);
   const dateLabelText = formatScheduleDateLabel(date);
+  const endAt = expectedEnd?.endAt ?? null;
+
   const base = {
     scheduled: true,
     dateLabel: dateLabelText,
     startLabel: startedAt && !Number.isNaN(startedAt.getTime())
       ? startedAt.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })
-      : "",
+      : plannedStart
+        ? plannedStart.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })
+        : "",
     endLabel: expectedEnd?.endAt
       ? expectedEnd.endAt.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })
       : estLabel,
-    startAt: startedAt && !Number.isNaN(startedAt.getTime()) ? startedAt : null,
-    endAt: expectedEnd?.endAt ?? null,
+    startAt: startedAt && !Number.isNaN(startedAt.getTime()) ? startedAt : plannedStart,
+    endAt,
     onHold: false,
+    expectedEndDate: expectedEnd?.date || features?.expectedEndDate || null,
+    expectedEndTime: expectedEnd?.time || features?.expectedEndTime || null,
   };
 
-  if (dbStatus === "completed" && progress >= 100) {
+  if (dbStatus === "pending_review") {
+    return {
+      ...base,
+      status: "pending_review",
+      canUpdateProgress: false,
+      canStartTask: false,
+      reason: "This task is awaiting manager review.",
+      projectStatus: "PENDING_REVIEW",
+    };
+  }
+
+  if (dbStatus === "completed") {
     return {
       ...base,
       status: "completed",
@@ -213,6 +330,27 @@ function evaluateDurationProjectTask(task, features, date) {
       canStartTask: false,
       reason: "This task is completed. Progress can no longer be changed.",
       projectStatus: "COMPLETED",
+    };
+  }
+
+  if (endAt && moment >= endAt) {
+    if (progress >= 100) {
+      return {
+        ...base,
+        status: "overdue",
+        canUpdateProgress: false,
+        canStartTask: false,
+        reason: OVERDUE_SUBMIT_HINT,
+        projectStatus: "OVERDUE",
+      };
+    }
+    return {
+      ...base,
+      status: "overdue",
+      canUpdateProgress: false,
+      canStartTask: false,
+      reason: "This task is overdue. Only a manager or authorized assigner can update it.",
+      projectStatus: "OVERDUE",
     };
   }
 
@@ -250,7 +388,18 @@ export function pastScheduleError(task, now = new Date(), options = {}) {
   const durationBased = isDurationBasedProjectTask(task);
   const start = String(task?.startTime || "").slice(0, 5);
   const end = String(task?.endTime || "").slice(0, 5);
-  if (start && end && end <= start) return "End time must be later than the start time.";
+  const rangeErr = scheduleRangeError({
+    scheduledDate: date,
+    startTime: start,
+    expectedEndDate: String(task?.expectedEndDate || task?.endDate || "").slice(0, 10),
+    expectedEndTime: String(task?.expectedEndTime || task?.endTime || "").slice(0, 5),
+    endDate: String(task?.endDate || "").slice(0, 10),
+    endTime: end,
+  });
+  if (rangeErr && start && end) return rangeErr;
+  if (start && end && end <= start && !task?.expectedEndDate) {
+    return "End time must be later than the start time.";
+  }
   const current = zonedNowParts(now);
   if (date < current.date) {
     if (options.allowHistoricalDates) return "";
@@ -301,6 +450,8 @@ export function applyStoredAdjustedEnd(features) {
   if (!shifted) return source;
   source.endTime = shifted.time;
   source.endDate = shifted.date;
+  source.expectedEndTime = shifted.time;
+  source.expectedEndDate = shifted.date;
   return source;
 }
 
@@ -326,7 +477,9 @@ export function shiftZonedSlot(dateStr, timeStr, deltaMs, timeZone = APP_TIMEZON
 function scheduledSlot(features) {
   const date = String(features?.scheduledDate || "").slice(0, 10);
   const stored = applyStoredAdjustedEnd(features);
-  const endDate = String(stored.endDate || features?.endDate || date).slice(0, 10);
+  const endDate = String(
+    stored.expectedEndDate || stored.endDate || features?.expectedEndDate || features?.endDate || date,
+  ).slice(0, 10);
   const durationBased = String(features?.durationMode || "").toLowerCase() === "duration";
   if (durationBased) {
     const actualStart = durationTaskActualStart(features);
@@ -351,10 +504,114 @@ function scheduledSlot(features) {
     return { date, endDate, startTime, endTime, startAt, endAt };
   }
   const startTime = String(features?.startTime || "").slice(0, 5);
-  const endTime = String(stored.endTime || features?.endTime || "").slice(0, 5);
+  const endTime = String(
+    stored.expectedEndTime || stored.endTime || features?.expectedEndTime || features?.endTime || "",
+  ).slice(0, 5);
   const startAt = /^\d{4}-\d{2}-\d{2}$/.test(date) ? zonedInstant(date, startTime) : null;
-  const endAt = /^\d{4}-\d{2}-\d{2}$/.test(endDate) ? zonedInstant(endDate, endTime) : null;
+  const endAt = /^\d{4}-\d{2}-\d{2}$/.test(endDate) && /^\d{2}:\d{2}$/.test(endTime)
+    ? zonedInstant(endDate, endTime)
+    : null;
   return { date, endDate, startTime, endTime, startAt, endAt };
+}
+
+function evaluateManualStartSlotTask(task, features, slot, now = new Date()) {
+  const progress = Number(task?.progress ?? 0);
+  const dbStatus = String(task?.status || "pending").toLowerCase();
+  const actualStart = durationTaskActualStart(features);
+  const startedAt = actualStart ? new Date(actualStart) : null;
+  const moment = now instanceof Date ? now : new Date(now);
+  const extraMs = Math.max(0, Number(task?.extraTimeMinutes || 0)) * 60_000;
+  const endAt = slot.endAt ? new Date(slot.endAt.getTime() + extraMs) : null;
+  const dateLabelText = formatScheduleDateLabel(slot.date);
+
+  const base = {
+    scheduled: true,
+    dateLabel: dateLabelText,
+    startLabel: startedAt && !Number.isNaN(startedAt.getTime())
+      ? startedAt.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })
+      : clockLabel(slot.startTime),
+    endLabel: endAt
+      ? endAt.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })
+      : clockLabel(slot.endTime),
+    startAt: startedAt && !Number.isNaN(startedAt.getTime()) ? startedAt : slot.startAt,
+    endAt,
+    onHold: false,
+    expectedEndDate: slot.endDate,
+    expectedEndTime: slot.endTime,
+  };
+
+  if (dbStatus === "pending_review") {
+    return {
+      ...base,
+      status: "pending_review",
+      canUpdateProgress: false,
+      canStartTask: false,
+      reason: "This task is awaiting manager review.",
+      projectStatus: "PENDING_REVIEW",
+    };
+  }
+
+  if (dbStatus === "completed") {
+    return {
+      ...base,
+      status: "completed",
+      canUpdateProgress: false,
+      canStartTask: false,
+      reason: "This task is completed. Progress can no longer be changed.",
+      projectStatus: "COMPLETED",
+    };
+  }
+
+  if (endAt && moment >= endAt) {
+    if (progress >= 100) {
+      return {
+        ...base,
+        status: "overdue",
+        canUpdateProgress: false,
+        canStartTask: false,
+        reason: OVERDUE_SUBMIT_HINT,
+        projectStatus: "OVERDUE",
+      };
+    }
+    return {
+      ...base,
+      status: "overdue",
+      canUpdateProgress: false,
+      canStartTask: false,
+      reason: "This task is overdue. Only a manager or authorized assigner can update it.",
+      projectStatus: "OVERDUE",
+    };
+  }
+
+  if (!actualStart) {
+    const legacyStarted = dbStatus === "in_progress";
+    return {
+      ...base,
+      status: legacyStarted ? "in_progress" : "pending",
+      canUpdateProgress: legacyStarted,
+      canStartTask: !legacyStarted,
+      reason: legacyStarted ? "" : "Click Start when you begin working on this task.",
+      projectStatus: legacyStarted ? "IN_PROGRESS" : "PENDING",
+    };
+  }
+
+  return {
+    ...base,
+    status: "in_progress",
+    canUpdateProgress: true,
+    canStartTask: false,
+    reason: "",
+    projectStatus: "IN_PROGRESS",
+  };
+}
+
+function clockLabel(value) {
+  const match = /^(\d{2}):(\d{2})/.exec(String(value || ""));
+  if (!match) return "";
+  return new Date(2000, 0, 1, Number(match[1]), Number(match[2])).toLocaleTimeString("en-US", {
+    hour: "numeric",
+    minute: "2-digit",
+  });
 }
 
 export function holdSnapshot(features, now = new Date()) {
@@ -520,12 +777,42 @@ function withExtraDeadline(endAt, extraTimeMinutes) {
 export function evaluateScheduledTask(task, now = new Date()) {
   const features = objectFeatures(task?.features);
   const durationBased = isDurationBasedProjectTask(task);
-  const isProjectTask = Boolean(task?.projectId) || Boolean(features?.projectTask);
+  const isLifecycleScheduledTask =
+    Boolean(task?.projectId)
+    || Boolean(features?.projectTask)
+    || Boolean(features?.standaloneClientTask);
   const date = String(features?.scheduledDate || "").slice(0, 10);
   const dbStatus = String(task?.status || "pending").toLowerCase();
 
-  if (durationBased && isProjectTask && features) {
-    const durationEval = evaluateDurationProjectTask(task, features, date);
+  if (isStandaloneManualStartTask(task) && features) {
+    const slot = scheduledSlot(features);
+    const manualEval = evaluateManualStartSlotTask(task, features, slot, now);
+    if (isTaskHoldActive(features)) {
+      return {
+        ...manualEval,
+        status: "on_hold",
+        onHold: true,
+        canUpdateProgress: false,
+        canStartTask: false,
+        reason: "This task is on hold. Progress updates are locked until the task is resumed.",
+        projectStatus: "ON_HOLD",
+      };
+    }
+    if (dbStatus === "pending_review") {
+      return {
+        ...manualEval,
+        status: "pending_review",
+        canUpdateProgress: false,
+        canStartTask: false,
+        reason: "This task is awaiting manager review.",
+        projectStatus: "PENDING_REVIEW",
+      };
+    }
+    return manualEval;
+  }
+
+  if (durationBased && isLifecycleScheduledTask && features) {
+    const durationEval = evaluateDurationProjectTask(task, features, date, now);
     if (isTaskHoldActive(features)) {
       return {
         ...durationEval,
@@ -599,23 +886,39 @@ export function evaluateScheduledTask(task, now = new Date()) {
 
   const progress = Number(task?.progress ?? 0);
   const moment = now instanceof Date ? now : new Date(now);
+  const actualStart = durationTaskActualStart(features);
+  const legacyStarted = dbStatus === "in_progress" || Boolean(actualStart);
   let status = "in_progress";
   let canUpdateProgress = true;
+  let canStartTask = false;
   let reason = "";
   if (moment < startAt) {
-    status = "pending";
-    canUpdateProgress = false;
-    reason = "Progress updates are locked until the scheduled start time.";
-  } else if (moment >= endAt && progress < 100) {
+    if (legacyStarted) {
+      status = "in_progress";
+      canUpdateProgress = true;
+      reason = "";
+    } else {
+      status = "pending";
+      canUpdateProgress = false;
+      canStartTask = Boolean(features?.standaloneClientTask);
+      reason = canStartTask
+        ? "Click Start when you begin working on this task."
+        : "Progress updates are locked until the scheduled start time.";
+    }
+  } else if (moment >= endAt) {
     status = "overdue";
     canUpdateProgress = false;
-    reason = "This task is overdue. A manager must reschedule or grant extra time before progress can be updated.";
+    canStartTask = false;
+    reason = progress >= 100
+      ? OVERDUE_SUBMIT_HINT
+      : "This task is overdue. Only a manager or authorized assigner can update it.";
   }
 
   return {
     scheduled: true,
     status,
     canUpdateProgress,
+    canStartTask,
     reason,
     startAt,
     endAt,
@@ -627,7 +930,7 @@ export function evaluateScheduledTask(task, now = new Date()) {
 export function scheduleChanged(previousFeatures, nextFeatures) {
   const previous = objectFeatures(previousFeatures) || {};
   const next = objectFeatures(nextFeatures) || {};
-  return ["scheduledDate", "startTime", "endTime"].some(
+  return ["scheduledDate", "startTime", "endTime", "expectedEndDate", "expectedEndTime", "endDate"].some(
     (key) => String(previous[key] || "") !== String(next[key] || ""),
   );
 }

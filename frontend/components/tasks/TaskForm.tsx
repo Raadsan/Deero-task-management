@@ -9,6 +9,7 @@ import {
 import { ROUTES, SWR_CACH_KEYS, TASK_PRIORITIES } from "@/lib/constants";
 import { btnFormCancel, btnFormSubmit } from "@/lib/dashboard-ui";
 import { evaluateScheduledTask, holdSnapshot } from "@/lib/scheduled-task-window";
+import { canManageOverdueTask, isEmployeeOverdueViewOnly } from "@/lib/task-overdue-employee";
 import { hasTransferHistory, transferProgressFloor } from "@/lib/task-transfer";
 import { useNow } from "@/lib/use-now";
 import { cn, getTaskStatus, resolveTaskDisplayStatus } from "@/lib/utils";
@@ -37,6 +38,21 @@ import { authClient } from "@/lib/auth-client";
 import { TaskPriority, TaskStatus } from "@/lib/schema";
 import { Task } from "@/lib/types";
 import Loader from "../Shared/Loader";
+import StandaloneClientScheduleSection from "./StandaloneClientScheduleSection";
+import {
+  buildClientSchedulePayload,
+  defaultStandaloneClientSchedule,
+  featuresFromClientSchedule,
+  scheduleStateFromTaskFeatures,
+  validateStandaloneClientSchedule,
+  type StandaloneClientScheduleState,
+} from "@/lib/standalone-client-schedule";
+import {
+  isGeneralStandaloneDeadlineInPast,
+  isScheduleManager,
+  zonedInstant,
+} from "@/lib/scheduled-task-window";
+import { DEFAULT_COMPANY_WORKING_DAYS } from "@/lib/company-working-days";
 
 interface Props {
   formType: "edit" | "create" | "own:edit";
@@ -88,7 +104,14 @@ export default function TaskForm({
   const [taskKind, setTaskKind] = useState<TaskKind | null>(initialKind);
   const [taskFeatures, setTaskFeatures] = useState<Array<{ id: string; name: string; done: boolean }>>([]);
   const [holdReason, setHoldReason] = useState("");
+  const [clientSchedule, setClientSchedule] = useState<StandaloneClientScheduleState>(() =>
+    defaultStandaloneClientSchedule(),
+  );
+  const [clientScheduleError, setClientScheduleError] = useState<string | null>(null);
   const taskOnHold = holdSnapshot(currentTask?.features).active;
+  const standaloneClientEditSchedule = !isCreate
+    ? scheduleStateFromTaskFeatures(currentTask?.features, currentTask?.startDate)
+    : null;
 
   const {
     handleSubmit,
@@ -150,6 +173,9 @@ export default function TaskForm({
 
   const taskStatus = getTaskStatus(formType);
   const session = authClient.useSession();
+  const canEditClientSchedule =
+    Boolean(standaloneClientEditSchedule)
+    && isScheduleManager(session.data?.user?.role as string | undefined);
   const showBranchFields = formType !== "own:edit";
 
   const { data: branchOptionsRes } = useSWR(
@@ -218,13 +244,18 @@ export default function TaskForm({
   const selectedBranchName =
     branchOptions.find((portfolio) => String(portfolio.id) === String(selectedBranchId))?.name ?? "";
 
-  const { data: branchClientsRes } = useSWR(
+  const {
+    data: branchClientsRes,
+    error: branchClientsError,
+    isLoading: branchClientsLoading,
+  } = useSWR(
     isCreate && selectedBranchId
       ? ["task-form-clients", selectedBranchId]
       : null,
     () => getTaskFormClientsByBranch(selectedBranchId),
   );
-  const branchClients = branchClientsRes?.data ?? [];
+  const branchClients = branchClientsRes?.success === false ? [] : (branchClientsRes?.data ?? []);
+  const branchClientsLoadFailed = Boolean(branchClientsError) || branchClientsRes?.success === false;
   const EMPTY_PENDING_SERVICES = useMemo(() => [], []);
 
   const currentUserId = session.data?.user?.id;
@@ -263,6 +294,11 @@ export default function TaskForm({
   const now = useNow();
   const scheduleGate = evaluateScheduledTask(currentTask, now);
   const scheduleLocked = scheduleGate.scheduled && !scheduleGate.canUpdateProgress;
+  const taskActor = {
+    id: currentUserId,
+    role: session.data?.user?.role,
+    name: session.data?.user?.name,
+  };
   const router = useRouter();
   const { mutate } = useSWRConfig();
   const isModal = Boolean(onSuccess || onCancel);
@@ -278,6 +314,11 @@ export default function TaskForm({
     setValue("taskName", "", { shouldValidate: false });
     setValue("description", "", { shouldValidate: false });
     setValue("assigneeId", "", { shouldValidate: false });
+    setClientScheduleError(null);
+    if (kind === "client") {
+      setClientSchedule(defaultStandaloneClientSchedule());
+      setTaskFeatures([]);
+    }
   }
 
   const watchServiceInformation = watch("serviceInformation");
@@ -287,6 +328,11 @@ export default function TaskForm({
   const pendingServiceOptions = selectedClient?.pendingServices ?? EMPTY_PENDING_SERVICES;
   const watchAssingneeId = watch("assigneeId");
   const isAssignee = String(currentUserId) === String(watchAssingneeId);
+  const assigneeOverdueLocked = Boolean(
+    currentTask
+    && isAssignee
+    && isEmployeeOverdueViewOnly(currentTask, taskActor, now),
+  );
 
   const watchedPriority = watch("priority");
   const watchedStatus = watch("status");
@@ -297,6 +343,16 @@ export default function TaskForm({
   const isDeadlinePast = watchedDeadline
     ? new Date(watchedDeadline).getTime() < Date.now()
     : false;
+  const generalHistoricalAutoComplete =
+    isCreate
+    && taskKind === "general"
+    && Boolean(watchedDeadline)
+    && isGeneralStandaloneDeadlineInPast(watchedDeadline, now);
+
+  useEffect(() => {
+    const fromTask = scheduleStateFromTaskFeatures(currentTask?.features, currentTask?.startDate);
+    if (fromTask) setClientSchedule(fromTask);
+  }, [currentTask?.id, currentTask?.features, currentTask?.startDate]);
 
   useEffect(() => {
     if (!isCreate) return;
@@ -340,7 +396,7 @@ export default function TaskForm({
   }, [isCreate, watchInstitutionId, pendingServiceOptions, initialData, getValues, setValue]);
 
   useEffect(() => {
-    if (!isCreate) return;
+    if (!isCreate || taskKind === "client") return;
     if (!watchServiceInformation || !pendingServiceOptions.length) {
       if (taskFeatures.length > 0) {
         setTaskFeatures([]);
@@ -363,10 +419,18 @@ export default function TaskForm({
         setTaskFeatures([]);
       }
     }
-  }, [isCreate, watchServiceInformation, pendingServiceOptions]);
+  }, [isCreate, taskKind, watchServiceInformation, pendingServiceOptions]);
 
   useEffect(() => {
-    if (currentTask?.features && Array.isArray(currentTask.features)) {
+    if (!currentTask?.features) return;
+    const isClientTask =
+      (currentTask.institutions && currentTask.institutions.length > 0)
+      || taskKind === "client";
+    if (isClientTask) {
+      setTaskFeatures([]);
+      return;
+    }
+    if (Array.isArray(currentTask.features)) {
       setTaskFeatures(
         currentTask.features.map((f: any, i: number) => ({
           id: String(f.id ?? i),
@@ -374,8 +438,19 @@ export default function TaskForm({
           done: Boolean(f.done || f.completed),
         })),
       );
+      return;
     }
-  }, [currentTask]);
+    const deliverables = (currentTask.features as { deliverables?: unknown }).deliverables;
+    if (Array.isArray(deliverables)) {
+      setTaskFeatures(
+        deliverables.map((f: any, i: number) => ({
+          id: String(f.id ?? i),
+          name: f.name ?? String(f),
+          done: Boolean(f.done || f.completed),
+        })),
+      );
+    }
+  }, [currentTask, taskKind]);
 
   function toggleFeatureDone(index: number, isDone: boolean) {
     const updated = [...taskFeatures];
@@ -386,7 +461,7 @@ export default function TaskForm({
       const doneCount = updated.filter((f) => f.done).length;
       const newProgress = Math.round((doneCount / updated.length) * 100);
       setValue("progress", newProgress, { shouldValidate: true });
-      if (newProgress > 0 && watchedStatus === TaskStatus.pending) {
+      if (taskKind !== "client" && newProgress > 0 && watchedStatus === TaskStatus.pending) {
         setValue("status", TaskStatus.in_progress, { shouldValidate: true });
       }
     }
@@ -479,6 +554,15 @@ export default function TaskForm({
     if (formType === "create") {
       const createData = data as z.infer<typeof CreateTaskSchema>;
       const isGeneral = createData.taskKind === "general";
+      if (!isGeneral) {
+        const scheduleErr = validateStandaloneClientSchedule(clientSchedule);
+        if (scheduleErr) {
+          setClientScheduleError(scheduleErr);
+          toast.error(scheduleErr);
+          return;
+        }
+        setClientScheduleError(null);
+      }
       const targetAssignees = selectedAssigneeIds.length > 0 ? selectedAssigneeIds : [createData.assigneeId];
       setStartTransition(async () => {
           const clientObj = branchClients.find((c) => String(c.id) === String(createData.clientInstitutionId));
@@ -500,16 +584,36 @@ export default function TaskForm({
             department: createData.department,
             priority: createData.priority,
             supervisor: createData.supervisor?.trim() || "",
-            startDate: createData.startDate ?? null,
-            deadline: createData.deadline ?? null,
+            startDate: isGeneral ? (createData.startDate ?? null) : null,
+            deadline: isGeneral ? (createData.deadline ?? null) : null,
             extraTimeMinutes: Math.round(Number(createData.extraTimeHours ?? 0) * 60),
-            progress: createData.status === TaskStatus.completed ? 100 : Number(createData.progress ?? 0),
-            completedAt: createData.status === TaskStatus.completed ? (createData.completedAt ?? new Date()) : null,
+            progress: isGeneral && createData.status === TaskStatus.completed
+              ? 100
+              : Number(createData.progress ?? 0),
+            completedAt:
+              isGeneral && createData.status === TaskStatus.completed
+                ? (createData.completedAt ?? new Date())
+                : null,
             isPersonal: false,
-            features: taskFeatures,
+            features: isGeneral && taskFeatures.length ? taskFeatures : undefined,
+            clientSchedule: isGeneral ? undefined : buildClientSchedulePayload(clientSchedule),
+            schedule: isGeneral
+              ? undefined
+              : {
+                  workingDays: clientSchedule.workingDays?.length
+                    ? clientSchedule.workingDays
+                    : [...DEFAULT_COMPANY_WORKING_DAYS],
+                  holidays: clientSchedule.holidays ?? [],
+                  hours: clientSchedule.companyWorkingHours,
+                },
           });
         if (result?.success) {
-          toast.success("Successfully Created Task.");
+          const createdCount = Number((result as { meta?: { count?: number } })?.meta?.count);
+          toast.success(
+            createdCount > 1
+              ? `Created ${createdCount} scheduled tasks.`
+              : "Successfully created task.",
+          );
           refreshTasksList();
           // Reset form state so next creation starts clean
           reset({
@@ -532,6 +636,8 @@ export default function TaskForm({
           setExtraTimeUntil(undefined);
           setTaskKind(null);
           setTaskFeatures([]);
+          setClientSchedule(defaultStandaloneClientSchedule());
+          setClientScheduleError(null);
           setSelectedAssigneeIds([]);
           // Re-apply the user's default portfolio so next creation is pre-selected
           const defaultId = branchOptionsRes?.data?.defaultBranchId;
@@ -542,6 +648,15 @@ export default function TaskForm({
         toast.error(result?.errors?.message || "Failed to created Task");
       });
     } else if (formType === "edit") {
+      if (canEditClientSchedule) {
+        const scheduleErr = validateStandaloneClientSchedule(clientSchedule);
+        if (scheduleErr) {
+          setClientScheduleError(scheduleErr);
+          toast.error(scheduleErr);
+          return;
+        }
+        setClientScheduleError(null);
+      }
       if (data.status === TaskStatus.on_hold && !taskOnHold && !holdReason.trim()) {
         toast.error("A reason is required to put this task on hold");
         return;
@@ -560,9 +675,24 @@ export default function TaskForm({
             return;
           }
         }
+        const existingFeatures =
+          currentTask?.features && typeof currentTask.features === "object" && !Array.isArray(currentTask.features)
+            ? (currentTask.features as Record<string, unknown>)
+            : null;
+        const scheduledFeatures =
+          canEditClientSchedule
+            ? featuresFromClientSchedule(clientSchedule, existingFeatures)
+            : null;
+        const editFeaturesPayload = scheduledFeatures
+          ?? (taskFeatures.length ? taskFeatures : undefined);
+        const scheduleStartInstant =
+          scheduledFeatures && canEditClientSchedule
+            ? zonedInstant(clientSchedule.scheduledDate, clientSchedule.startTime)
+            : null;
+
         const result = await editTask({
           taskId,
-          startDate: data.startDate,
+          startDate: scheduleStartInstant ?? data.startDate,
           deadline: data.deadline,
           extraTimeMinutes: Math.round(Number(data.extraTimeHours ?? 0) * 60),
           status: data.status === TaskStatus.on_hold ? (currentTask?.status || TaskStatus.in_progress) : data.status,
@@ -575,7 +705,7 @@ export default function TaskForm({
           progress: data.progress,
           completedAt: data.status === TaskStatus.completed ? (data.completedAt ?? new Date()) : null,
           serviceInformation: data.serviceInformation,
-          ...(taskFeatures.length ? { features: taskFeatures } : {}),
+          ...(editFeaturesPayload ? { features: editFeaturesPayload } : {}),
         });
         if (result.success) {
           toast.success(data.status === TaskStatus.on_hold ? "Task put on hold" : "Successfully Edited Task");
@@ -702,12 +832,18 @@ export default function TaskForm({
             <SelectElement
               labelText="Select Client"
               placeholder={
-                branchClients.length
-                  ? "Select client"
-                  : "No clients with pending services"
+                branchClientsLoading
+                  ? "Loading clients…"
+                  : branchClientsLoadFailed
+                    ? "Could not load clients"
+                    : branchClients.length
+                      ? "Select client"
+                      : "No active clients found"
               }
               defaultValue={watchInstitutionId}
-              disbaleSelect={transiton || !branchClients.length}
+              disbaleSelect={
+                transiton || branchClientsLoading || branchClientsLoadFailed || !branchClients.length
+              }
               errorMessage={fieldMessage("clientInstitutionId")}
               invalid={fieldInvalid("clientInstitutionId")}
               compact={isModal}
@@ -728,14 +864,19 @@ export default function TaskForm({
                 setValue("serviceInformation", "", { shouldValidate: false });
               }}
             />
+            {branchClientsLoadFailed && !branchClientsLoading ? (
+              <p className="text-sm text-red-600">
+                {branchClientsRes?.errors?.message ?? "Failed to load clients. Refresh and try again."}
+              </p>
+            ) : null}
             <SelectElement
               labelText="Select Service"
               placeholder={
-                watchInstitutionId
-                  ? pendingServiceOptions.length
-                    ? "Select pending service"
-                    : "No pending services"
-                  : "Select client first"
+                !watchInstitutionId
+                  ? "Select client first"
+                  : pendingServiceOptions.length
+                    ? "Select service"
+                    : "No services in Services Management for this portfolio"
               }
               value={watchServiceInformation}
               defaultValue={watchServiceInformation}
@@ -748,7 +889,7 @@ export default function TaskForm({
               elementRenderer={() =>
                 pendingServiceOptions.map((service) => (
                   <GetSelectItem
-                    key={service.agreementId}
+                    key={`${service.source ?? "x"}-${service.agreementId ?? ""}-${service.projectId ?? ""}-${service.serviceId ?? ""}-${service.subServiceId ?? ""}-${service.label}`}
                     value={service.label}
                     label={service.label}
                   />
@@ -761,10 +902,16 @@ export default function TaskForm({
                 });
               }}
             />
+            {watchInstitutionId && !pendingServiceOptions.length ? (
+              <p className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                No active services are set up for portfolio &quot;{selectedBranchName}&quot;. Add services in
+                Services Management, link them on a client project, or add a client service agreement, then refresh.
+              </p>
+            ) : null}
           </>
         )}
 
-        {taskFeatures.length > 0 && (
+        {taskFeatures.length > 0 && taskKind !== "client" && (
           <div className="w-full rounded-xl border border-indigo-100 bg-indigo-50/40 p-4 space-y-3">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -820,6 +967,19 @@ export default function TaskForm({
             errorMessage={fieldMessage("taskName")}
             invalid={fieldInvalid("taskName")}
             compact={isModal}
+          />
+        )}
+
+        {((isCreate && taskKind === "client") || canEditClientSchedule) && (
+          <StandaloneClientScheduleSection
+            value={clientSchedule}
+            onChange={(next) => {
+              setClientSchedule(next);
+              if (clientScheduleError) setClientScheduleError(null);
+            }}
+            primaryColor={formPrimaryColor}
+            compact={isModal}
+            error={clientScheduleError}
           />
         )}
 
@@ -991,38 +1151,46 @@ export default function TaskForm({
               compact={isModal}
             />
 
-            {/* Start Date & Due Date (Garab yaalo / Side-by-Side - Below Description) */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 py-1">
-              <DatePicker
-                labelText="Start Date (optional)"
-                disbaled={transiton || session.data?.user.role === "user"}
-                date={startDateValue ?? new Date()}
-                showTimePicker
-                compact={isModal}
-                setDate={(date) => {
-                  setValue("startDate", date, { shouldValidate: true });
-                }}
-                errorMessage={fieldMessage("startDate")}
-                invalid={fieldInvalid("startDate")}
-              />
+            {(!isCreate || taskKind === "general") && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 py-1">
+                <DatePicker
+                  labelText="Start Date (optional)"
+                  disbaled={transiton || session.data?.user.role === "user"}
+                  date={startDateValue ?? new Date()}
+                  showTimePicker
+                  compact={isModal}
+                  setDate={(date) => {
+                    setValue("startDate", date, { shouldValidate: true });
+                  }}
+                  errorMessage={fieldMessage("startDate")}
+                  invalid={fieldInvalid("startDate")}
+                />
 
-              <DatePicker
-                labelText="Due Date"
-                disbaled={transiton || session.data?.user.role === "user"}
-                date={deadlineValue}
-                showTimePicker
-                compact={isModal}
-                setDate={(date) => {
-                  setValue("deadline", date, { shouldValidate: true });
-                  const extraMinutes = Math.round(Number(extraTimeHoursValue ?? 0) * 60);
-                  setExtraTimeUntil(extraTimeDate(date, extraMinutes));
-                }}
-                errorMessage={fieldMessage("deadline")}
-                invalid={fieldInvalid("deadline")}
-              />
-            </div>
+                <DatePicker
+                  labelText="Due Date"
+                  disbaled={transiton || session.data?.user.role === "user"}
+                  date={deadlineValue}
+                  showTimePicker
+                  compact={isModal}
+                  setDate={(date) => {
+                    setValue("deadline", date, { shouldValidate: true });
+                    const extraMinutes = Math.round(Number(extraTimeHoursValue ?? 0) * 60);
+                    setExtraTimeUntil(extraTimeDate(date, extraMinutes));
+                  }}
+                  errorMessage={fieldMessage("deadline")}
+                  invalid={fieldInvalid("deadline")}
+                />
+              </div>
+            )}
 
-            {isCreate && isDeadlinePast && (
+            {generalHistoricalAutoComplete ? (
+              <p className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-900">
+                Due date/time is in the past. This general task will be saved as <strong>100% completed</strong> when
+                you create it (no review required).
+              </p>
+            ) : null}
+
+            {isCreate && taskKind === "general" && isDeadlinePast && !generalHistoricalAutoComplete && (
               <SelectElement
                 disbaleSelect={transiton || session.data?.user.role === "user"}
                 labelText="Select Task Status"
@@ -1199,10 +1367,15 @@ export default function TaskForm({
                     <Lock className="size-4 shrink-0 text-zinc-500" />
                     <span>{scheduleGate.reason}</span>
                   </div>
-                ) : resolveTaskDisplayStatus(currentTask, undefined, now) === "overdue" && !(Number(extraTimeHoursValue) > 0) ? (
-                  <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs font-semibold text-red-800">
-                    <Lock className="size-4 shrink-0 text-red-600" />
-                    <span>Task is overdue and expired. Progress updates are locked until extra time is added.</span>
+                ) : assigneeOverdueLocked ? (
+                  <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs font-semibold text-red-900">
+                    <span>
+                      This task is overdue. You can view details only. Contact a manager or authorized assigner to reschedule or reopen it.
+                    </span>
+                  </div>
+                ) : resolveTaskDisplayStatus(currentTask, undefined, now) === "overdue" && canManageOverdueTask(taskActor, currentTask) ? (
+                  <div className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs font-semibold text-amber-900">
+                    <span>Task is overdue. Reschedule, adjust assignment, or manage completion per your manager permissions.</span>
                   </div>
                 ) : Number(extraTimeHoursValue) > 0 ? (
                   <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs font-semibold text-emerald-800">
@@ -1240,7 +1413,7 @@ export default function TaskForm({
                       },
                     }),
                   }}
-                  disbaled={!isAssignee || scheduleLocked || (!scheduleGate.scheduled && resolveTaskDisplayStatus(currentTask, undefined, now) === "overdue" && !(Number(extraTimeHoursValue) > 0)) || transiton}
+                  disbaled={!isAssignee || assigneeOverdueLocked || scheduleLocked || transiton}
                   errorMessage={fieldMessage("progress")}
                   invalid={fieldInvalid("progress")}
                   compact={isModal}

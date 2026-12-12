@@ -197,3 +197,65 @@ export function matchesMyTaskClientFilter(task: Task, filter: MyTaskClientFilter
   if (filter === "all") return true;
   return resolveMyTaskClientId(task) === filter;
 }
+
+function isoDayFromTaskDate(value: unknown): string {
+  if (!value) return "";
+  const d = value instanceof Date ? value : new Date(String(value));
+  if (Number.isNaN(d.getTime())) return "";
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+/** Scheduled span used for list date filters (ISO yyyy-mm-dd). */
+export function taskScheduleDateSpan(task: Task): { start: string; end: string } | null {
+  const features =
+    task.features && typeof task.features === "object" && !Array.isArray(task.features)
+      ? (task.features as Record<string, unknown>)
+      : null;
+
+  let start = String(features?.scheduledDate || "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) {
+    start = isoDayFromTaskDate(task.startDate);
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) {
+    start = isoDayFromTaskDate(task.deadline);
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) return null;
+
+  let end = String(features?.expectedEndDate || features?.endDate || "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(end)) {
+    end = isoDayFromTaskDate(task.deadline);
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(end)) {
+    end = start;
+  }
+  if (end < start) end = start;
+
+  return { start, end };
+}
+
+/** True when task schedule overlaps the inclusive filter range (either boundary may be empty). */
+export function matchesMyTaskScheduleDateRange(
+  task: Task,
+  filterStart: string,
+  filterEnd: string,
+): boolean {
+  const from = String(filterStart || "").slice(0, 10);
+  const to = String(filterEnd || "").slice(0, 10);
+  if (!from && !to) return true;
+
+  const span = taskScheduleDateSpan(task);
+  if (!span) return false;
+
+  const rangeStart = /^\d{4}-\d{2}-\d{2}$/.test(from) ? from : to;
+  const rangeEnd = /^\d{4}-\d{2}-\d{2}$/.test(to) ? to : from;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(rangeStart) || !/^\d{4}-\d{2}-\d{2}$/.test(rangeEnd)) {
+    return true;
+  }
+
+  const effectiveFrom = rangeStart <= rangeEnd ? rangeStart : rangeEnd;
+  const effectiveTo = rangeStart <= rangeEnd ? rangeEnd : rangeStart;
+  return span.start <= effectiveTo && span.end >= effectiveFrom;
+}

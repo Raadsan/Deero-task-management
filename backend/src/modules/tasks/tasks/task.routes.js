@@ -17,6 +17,7 @@ import {
   getYearlyGraphData,
   getDashboardMetrics,
   getTasksReport,
+  getTaskFormClients,
 } from "./task.controller.js";
 
 const router = Router();
@@ -28,6 +29,7 @@ router.get("/assigned/me", getMyTasks);
 router.get("/mine", getMyTasks);
 router.get("/", getAllTasks);
 router.get("/report/data", getTasksReport);
+router.get("/form/clients", getTaskFormClients);
 router.get("/:id", getTaskById);
 router.post("/", createTask);
 router.post("/:id/hold", holdTask);

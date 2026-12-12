@@ -36,6 +36,7 @@ import {
 import { Task } from "@/lib/types";
 import { authClient } from "@/lib/auth-client";
 import { evaluateScheduledTask } from "@/lib/scheduled-task-window";
+import { isEmployeeOverdueViewOnly } from "@/lib/task-overdue-employee";
 import { useNow } from "@/lib/use-now";
 import { cn, formatScheduledTask, formatTaskDeadline, resolveTaskDisplayStatus } from "@/lib/utils";
 import { ArrowRightLeft, Edit, Eye, Gauge, Lock } from "lucide-react";
@@ -49,6 +50,11 @@ type Props = {
 export default function MyTasksBoardOwnTable({ tasks, isLoading }: Props) {
   const session = authClient.useSession();
   const currentUserId = session.data?.user?.id;
+  const actor = {
+    id: currentUserId,
+    role: (session.data?.user as { role?: string } | undefined)?.role,
+    name: session.data?.user?.name,
+  };
   const now = useNow();
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize] = useState(10);
@@ -133,6 +139,7 @@ export default function MyTasksBoardOwnTable({ tasks, isLoading }: Props) {
                   paginatedTasks.map((task) => {
                     const displayStatus = resolveTaskDisplayStatus(task, currentUserId, now);
                     const progressGate = evaluateScheduledTask(task, now);
+                    const overdueViewOnly = isEmployeeOverdueViewOnly(task, actor, now);
 
                     return (
                       <TableRow key={task.id} className={dashboardTableBodyRowClass}>
@@ -193,49 +200,51 @@ export default function MyTasksBoardOwnTable({ tasks, isLoading }: Props) {
                             >
                               <Eye className="size-4" />
                             </Button>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              className={actionBtnEdit}
-                              title="Edit task details"
-                              onClick={() => {
-                                setSelectedTask(task);
-                                setEditOpen(true);
-                              }}
-                            >
-                              <Edit className="size-4" />
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              className={cn(
-                                actionBtnEdit,
-                                (displayStatus === "overdue" || displayStatus === "transferred") && "border-red-200 bg-red-50 text-red-600 hover:bg-red-100 hover:text-red-700",
-                              )}
-                              title={
-                                displayStatus === "transferred"
-                                  ? "Task transferred — progress disabled"
-                                  : !progressGate.canUpdateProgress
-                                    ? progressGate.reason
-                                    : displayStatus === "overdue"
-                                      ? "Progress locked — edit the task and add extra time"
-                                      : "Update progress"
-                              }
-                              disabled={displayStatus === "transferred" || !progressGate.canUpdateProgress || (!progressGate.scheduled && displayStatus === "overdue")}
-                              onClick={() => {
-                                setSelectedTask(task);
-                                setProgressOpen(true);
-                              }}
-                            >
-                              {displayStatus === "transferred" ? <ArrowRightLeft className="size-4" /> : displayStatus === "overdue" ? <Lock className="size-4" /> : <Gauge className="size-4" />}
-                            </Button>
-                            {task.id ? (
-                              <TaskDeleteDialog
-                                task={task}
-                                triggerClassNames={actionBtnDelete}
-                              />
+                            {!overdueViewOnly ? (
+                              <>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  className={actionBtnEdit}
+                                  title="Edit task details"
+                                  onClick={() => {
+                                    setSelectedTask(task);
+                                    setEditOpen(true);
+                                  }}
+                                >
+                                  <Edit className="size-4" />
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  className={cn(
+                                    actionBtnEdit,
+                                    displayStatus === "transferred" && "border-red-200 bg-red-50 text-red-600 hover:bg-red-100 hover:text-red-700",
+                                  )}
+                                  title={
+                                    displayStatus === "transferred"
+                                      ? "Task transferred — progress disabled"
+                                      : !progressGate.canUpdateProgress
+                                        ? progressGate.reason
+                                        : "Update progress"
+                                  }
+                                  disabled={displayStatus === "transferred" || !progressGate.canUpdateProgress}
+                                  onClick={() => {
+                                    setSelectedTask(task);
+                                    setProgressOpen(true);
+                                  }}
+                                >
+                                  {displayStatus === "transferred" ? <ArrowRightLeft className="size-4" /> : <Gauge className="size-4" />}
+                                </Button>
+                                {task.id ? (
+                                  <TaskDeleteDialog
+                                    task={task}
+                                    triggerClassNames={actionBtnDelete}
+                                  />
+                                ) : null}
+                              </>
                             ) : null}
                           </div>
                         </TableCell>

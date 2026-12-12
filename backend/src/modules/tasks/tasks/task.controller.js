@@ -9,6 +9,11 @@ import {
   taskBranchWhere,
 } from "../../../lib/portfolio-scope.js";
 import {
+  buildTaskFormClientOptions,
+  taskFormClientInclude,
+  taskFormClientWhere,
+} from "../../../lib/task-form-clients.js";
+import {
   normalizeTaskWriteStatus,
 } from "../../../lib/task-status.js";
 import {
@@ -21,6 +26,7 @@ import {
   taskMatchesManagementSearch,
 } from "../../../lib/task-management-filters.js";
 import { evaluateTaskLifecycle, initialPersistedStatusForCreate } from "../../../lib/task-lifecycle.js";
+import { employeeOverdueViewOnlyError } from "../../../lib/task-overdue-employee.js";
 import { assertTransferPreservesTaskState, canTransferTask, mergeAssignedByOnCreate } from "../../../lib/task-transfer.js";
 import { fridayScheduleErrorForReschedule } from "../../../lib/company-working-days.js";
 import {
@@ -44,10 +50,61 @@ import {
   mergeScheduleChange,
   objectFeatures,
   pastScheduleError,
+  PROJECT_REGISTRATION_SCHEDULE_OPTIONS,
   putTaskOnHold,
   resumeTaskHold,
   scheduleChanged,
+  scheduleSignature,
+  isGeneralStandaloneDeadlineInPast,
 } from "../../../lib/scheduled-task-window.js";
+import {
+  buildStandaloneClientFeatures,
+  expandClientScheduleOccurrences,
+  initialStandaloneClientTaskCreateState,
+  mergeDeliverablesIntoFeatures,
+  standaloneTaskFieldsFromOccurrence,
+  taskHasScheduleSignature,
+  validateClientScheduleInput,
+} from "../../../lib/standalone-client-task-schedule.js";
+import { resolveCompanyWorkingDays } from "../../../lib/company-working-days.js";
+import {
+  computeExpectedEndFromAnchor,
+  resolveEstimatedDuration,
+} from "../../../lib/task-estimated-duration.js";
+
+export const getTaskFormClients = async (req, res) => {
+  try {
+    const scope = getScope(req);
+    const portfolioId = String(req.query.portfolioId ?? req.query.branchId ?? "").trim();
+    if (!portfolioId) {
+      return res.status(400).json({ success: false, error: "portfolioId is required" });
+    }
+
+    const [clients, catalogServices] = await Promise.all([
+      prisma.client.findMany({
+        where: mergeWhere(taskFormClientWhere(), clientBranchWhere(scope)),
+        include: taskFormClientInclude(),
+        orderBy: { institution: "asc" },
+      }),
+      prisma.service.findMany({
+        where: {
+          isActive: true,
+          source: { not: "LEGACY" },
+          portfolioId,
+        },
+        include: {
+          subService: { orderBy: [{ sortOrder: "asc" }, { name: "asc" }] },
+        },
+        orderBy: [{ serviceCode: "asc" }, { serviceName: "asc" }],
+      }),
+    ]);
+
+    const data = buildTaskFormClientOptions(clients, portfolioId, catalogServices);
+    res.json({ success: true, data });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+};
 
 export const getAllTasks = async (req, res) => {
   try {
@@ -319,12 +376,46 @@ export const createTask = async (req, res) => {
           error: "Client is outside your portfolio scope",
         });
       }
+      if (!data.clientSchedule) {
+        return res.status(400).json({
+          success: false,
+          error: "Client tasks require scheduling (date, time, or recurring pattern).",
+        });
+      }
     }
 
     const createdTasks = [];
+    const manager = isScheduleManager(scope.user?.role ?? req.session?.user?.role);
+    const useClientSchedule = Boolean(data.clientId && data.clientSchedule);
+    let scheduleOccurrences = [];
 
-    for (let i = 0; i < targetAssigneeIds.length; i++) {
-      const targetAssigneeId = targetAssigneeIds[i];
+    if (useClientSchedule) {
+      const scheduleValidation = validateClientScheduleInput(data.clientSchedule);
+      if (!scheduleValidation.ok) {
+        return res.status(400).json({ success: false, error: scheduleValidation.error });
+      }
+      const workingDays = resolveCompanyWorkingDays(data.schedule?.workingDays);
+      const companyHours = String(data.schedule?.hours || data.clientSchedule?.companyWorkingHours || "09:00-17:00");
+      scheduleOccurrences = expandClientScheduleOccurrences(
+        { ...data.clientSchedule, companyWorkingHours: companyHours },
+        workingDays,
+      );
+      if (!scheduleOccurrences.length) {
+        return res.status(400).json({
+          success: false,
+          error: "No valid working-day occurrences were generated for this schedule.",
+        });
+      }
+    }
+
+    const creationUnits = useClientSchedule
+      ? scheduleOccurrences.flatMap((occurrence) => targetAssigneeIds.map((assigneeId) => ({ occurrence, assigneeId })))
+      : targetAssigneeIds.map((assigneeId) => ({ occurrence: null, assigneeId }));
+
+    const duplicateCache = new Map();
+
+    for (let i = 0; i < creationUnits.length; i++) {
+      const { occurrence, assigneeId: targetAssigneeId } = creationUnits[i];
       const assignee = await prisma.staff.findUnique({
         where: { id: targetAssigneeId },
         select: { id: true, portfolioId: true },
@@ -332,54 +423,132 @@ export const createTask = async (req, res) => {
       if (!assignee) continue;
       if (denyIfOutOfScope(res, scope, assignee.portfolioId)) continue;
 
-      let taskId = (i === 0 && data.id) ? data.id : await generateCustomId({ entityTybe: "tasks" });
-
-      const normalized = normalizeTaskWriteStatus({
-        status: data.status,
-        progress: data.progress,
-        deadline: data.deadline,
-        startDate: data.startDate,
-        extraTimeMinutes: data.extraTimeMinutes,
-        currentStatus: "pending",
-        currentProgress: data.progress ?? 0,
-        isCreate: true,
-        isManager: isScheduleManager(scope.user?.role ?? req.session?.user?.role),
-      });
-      if (normalized.error) {
-        return res.status(400).json({ success: false, error: normalized.error });
+      if (useClientSchedule && occurrence) {
+        const cacheKey = `${data.clientId}:${targetAssigneeId}`;
+        if (!duplicateCache.has(cacheKey)) {
+          const existing = await prisma.task.findMany({
+            where: {
+              assgineeId: targetAssigneeId,
+              projectId: null,
+              clientTask: { some: { clientId: data.clientId } },
+            },
+            select: { id: true, features: true },
+            take: 300,
+          });
+          duplicateCache.set(cacheKey, existing);
+        }
+        const signature = scheduleSignature(occurrence);
+        const already = duplicateCache.get(cacheKey)?.some((row) => taskHasScheduleSignature(row, signature));
+        if (already) continue;
       }
 
-      const initialStatus = initialPersistedStatusForCreate(
-        {
-          progress: normalized.progress,
-          deadline: data.deadline ? new Date(data.deadline) : null,
-          startDate: data.startDate ? new Date(data.startDate) : null,
-          extraTimeMinutes: Math.max(0, Number(data.extraTimeMinutes) || 0),
-          features: Array.isArray(data.features) ? data.features : data.features,
-        },
-        new Date(),
-      );
+      let taskId = (i === 0 && data.id) ? data.id : await generateCustomId({ entityTybe: "tasks" });
 
-      const taskData = {
-        id: taskId,
-        description: data.description,
-        status: initialStatus,
-        priority: data.priority?.toLowerCase(),
-        department: data.department || "General",
-        deadline: data.deadline ? new Date(data.deadline) : null,
-        extraTimeMinutes: Math.max(0, Number(data.extraTimeMinutes) || 0),
-        completedAt: normalized.status === "completed" ? (data.completedAt ? new Date(data.completedAt) : new Date()) : null,
-        progressUpdatedAt: normalized.progress > 0 ? new Date() : null,
-        startDate: data.startDate ? new Date(data.startDate) : null,
-        assgineeId: targetAssigneeId,
-        supervisor: data.supervisor || "",
-        progress: normalized.progress,
-        serviceInformation: data.serviceInformation || "",
-        isPersonal: Boolean(data.isPersonal),
-        features: Array.isArray(data.features)
+      const checklist = Array.isArray(data.features) ? data.features : data.features?.deliverables;
+      const now = new Date();
+      let taskData;
+
+      if (useClientSchedule && occurrence) {
+        const companyHours = String(data.schedule?.hours || data.clientSchedule?.companyWorkingHours || "09:00-17:00");
+        const scheduleFields = standaloneTaskFieldsFromOccurrence(occurrence, targetAssigneeId, companyHours);
+        const features = mergeDeliverablesIntoFeatures(
+          mergeAssignedByOnCreate(
+            buildStandaloneClientFeatures(occurrence, checklist, companyHours, {
+              workingDays: data.schedule?.workingDays,
+              holidays: data.schedule?.holidays,
+            }),
+            scope.user?.id ?? req.session?.user?.id,
+          ),
+          checklist,
+        );
+        const initial = initialStandaloneClientTaskCreateState(
+          occurrence,
+          { ...scheduleFields, features },
+          now,
+        );
+        taskData = {
+          id: taskId,
+          description: data.description,
+          status: initial.status,
+          priority: data.priority?.toLowerCase(),
+          department: data.department || "General",
+          deadline: initial.deadline,
+          extraTimeMinutes: Math.max(0, Number(data.extraTimeMinutes) || 0),
+          completedAt: initial.completedAt,
+          progressUpdatedAt: initial.progressUpdatedAt,
+          startDate: initial.startDate,
+          assgineeId: targetAssigneeId,
+          supervisor: data.supervisor || "",
+          progress: initial.progress,
+          serviceInformation: data.serviceInformation || "",
+          isPersonal: Boolean(data.isPersonal),
+          features: initial.features,
+        };
+      } else {
+        const normalized = normalizeTaskWriteStatus({
+          status: data.status,
+          progress: data.progress,
+          deadline: data.deadline,
+          startDate: data.startDate,
+          extraTimeMinutes: data.extraTimeMinutes,
+          currentStatus: "pending",
+          currentProgress: data.progress ?? 0,
+          isCreate: true,
+          isManager: manager,
+        });
+        if (normalized.error) {
+          return res.status(400).json({ success: false, error: normalized.error });
+        }
+
+        const generalDeadline = data.deadline ? new Date(data.deadline) : null;
+        const autoCompleteGeneral = isGeneralStandaloneDeadlineInPast(generalDeadline, now);
+
+        const initialStatus = autoCompleteGeneral
+          ? "completed"
+          : initialPersistedStatusForCreate(
+            {
+              progress: normalized.progress,
+              deadline: generalDeadline,
+              startDate: data.startDate ? new Date(data.startDate) : null,
+              extraTimeMinutes: Math.max(0, Number(data.extraTimeMinutes) || 0),
+              features: Array.isArray(data.features) ? data.features : data.features,
+            },
+            now,
+          );
+
+        let generalFeatures = Array.isArray(data.features)
           ? data.features
-          : mergeAssignedByOnCreate(data.features, scope.user?.id ?? req.session?.user?.id),
-      };
+          : mergeAssignedByOnCreate(data.features, scope.user?.id ?? req.session?.user?.id);
+        if (autoCompleteGeneral && generalFeatures && typeof generalFeatures === "object" && !Array.isArray(generalFeatures)) {
+          generalFeatures = {
+            ...generalFeatures,
+            actualCompletedAt: now.toISOString(),
+            autoCompletedOnCreate: true,
+            autoCompletedReason: "historical_expected_end",
+          };
+        }
+
+        taskData = {
+          id: taskId,
+          description: data.description,
+          status: initialStatus,
+          priority: data.priority?.toLowerCase(),
+          department: data.department || "General",
+          deadline: generalDeadline,
+          extraTimeMinutes: Math.max(0, Number(data.extraTimeMinutes) || 0),
+          completedAt: autoCompleteGeneral || normalized.status === "completed"
+            ? (data.completedAt ? new Date(data.completedAt) : now)
+            : null,
+          progressUpdatedAt: autoCompleteGeneral || normalized.progress > 0 ? now : null,
+          startDate: data.startDate ? new Date(data.startDate) : null,
+          assgineeId: targetAssigneeId,
+          supervisor: data.supervisor || "",
+          progress: autoCompleteGeneral ? 100 : normalized.progress,
+          serviceInformation: data.serviceInformation || "",
+          isPersonal: Boolean(data.isPersonal),
+          features: generalFeatures,
+        };
+      }
 
       if (!data.clientId) {
         const result = await prisma.task.create({ data: taskData });
@@ -404,6 +573,11 @@ export const createTask = async (req, res) => {
           { maxWait: 10000, timeout: 20000 },
         );
         createdTasks.push(result);
+        if (useClientSchedule && occurrence) {
+          const cacheKey = `${data.clientId}:${targetAssigneeId}`;
+          const list = duplicateCache.get(cacheKey);
+          if (list) list.push({ id: result.id, features: result.features });
+        }
         void notifyTaskAssignee(result, req.user?.name || req.session?.user?.name || "Management").catch((err) => {
           console.error("Failed to create assignee notification:", err);
         });
@@ -479,6 +653,15 @@ export const updateTask = async (req, res) => {
       return res.status(403).json({ success: false, error: "You do not have permission to add notes to this task" });
     }
     const manager = isScheduleManager(actorRole);
+    const actor = {
+      id: scope.user?.id ?? req.session?.user?.id,
+      role: actorRole,
+      name: scope.user?.name ?? req.session?.user?.name,
+    };
+    const overdueLock = employeeOverdueViewOnlyError(originalTask, actor);
+    if (overdueLock) {
+      return res.status(403).json({ success: false, error: overdueLock });
+    }
     if (!manager && status !== undefined) {
       const statusError = assertEmployeeMaySetStatus(status, false);
       if (statusError) {
@@ -503,7 +686,7 @@ export const updateTask = async (req, res) => {
       );
       const friday = fridayScheduleErrorForReschedule(originalFeatures, workingFeatures);
       if (friday) return res.status(400).json({ success: false, error: friday });
-      const past = pastScheduleError(workingFeatures);
+      const past = pastScheduleError(workingFeatures, new Date(), PROJECT_REGISTRATION_SCHEDULE_OPTIONS);
       if (past) return res.status(400).json({ success: false, error: past });
     }
     const workingTask = workingFeatures ? { ...originalTask, features: workingFeatures } : originalTask;
@@ -517,7 +700,12 @@ export const updateTask = async (req, res) => {
         return res.status(403).json({ success: false, error: progressError });
       }
     }
-    if (scheduleGate.scheduled && !scheduleGate.canUpdateProgress && (progressChanged || noteText)) {
+    if (
+      scheduleGate.scheduled
+      && !scheduleGate.canUpdateProgress
+      && (progressChanged || noteText)
+      && !manager
+    ) {
       return res.status(403).json({ success: false, error: scheduleGate.reason });
     }
     if (scheduleGate.scheduled && progressChanged) {
@@ -1096,13 +1284,27 @@ export const startTask = async (req, res) => {
   try {
     const task = await findAccessibleTask(scope, id, { user: true });
     if (!task) return res.status(404).json({ success: false, error: "Task not found" });
-    if (!isDurationBasedProjectTask(task)) {
-      return res.status(400).json({ success: false, error: "Only estimated-duration project tasks can be started this way." });
+    const featuresForStart = objectFeatures(task.features) || {};
+    const isStandaloneManual =
+      Boolean(featuresForStart.standaloneClientTask) && !isDurationBasedProjectTask(task);
+    const canStartDuration =
+      isDurationBasedProjectTask(task)
+      && (Boolean(featuresForStart.standaloneClientTask) || Boolean(task.projectId) || Boolean(featuresForStart.projectTask));
+    if (!canStartDuration && !isStandaloneManual) {
+      return res.status(400).json({ success: false, error: "This task cannot be started from the schedule view." });
     }
     if (!manager && task.assgineeId !== userId) {
       return res.status(403).json({ success: false, error: "Only the assigned employee or a manager can start this task." });
     }
-    const features = objectFeatures(task.features) || {};
+    const overdueLock = employeeOverdueViewOnlyError(task, {
+      id: userId,
+      role: scope.user?.role ?? req.session?.user?.role,
+      name: scope.user?.name ?? req.session?.user?.name,
+    });
+    if (overdueLock) {
+      return res.status(403).json({ success: false, error: overdueLock });
+    }
+    const features = featuresForStart;
     if (durationTaskActualStart(features)) {
       return res.status(400).json({ success: false, error: "This task has already been started." });
     }
@@ -1115,6 +1317,20 @@ export const startTask = async (req, res) => {
       actualStartAt: now.toISOString(),
       projectStatus: "IN_PROGRESS",
     };
+    if (
+      isDurationBasedProjectTask(task)
+      && !featuresForStart.standaloneClientTask
+    ) {
+      const durationSpec = resolveEstimatedDuration(nextFeatures);
+      const expectedFromStart = durationSpec
+        ? computeExpectedEndFromAnchor(now, durationSpec, nextFeatures)
+        : null;
+      if (expectedFromStart) {
+        nextFeatures.expectedEndDate = expectedFromStart.expectedEndDate;
+        nextFeatures.expectedEndTime = expectedFromStart.expectedEndTime;
+        nextFeatures.expectedEndAt = expectedFromStart.expectedEndAt;
+      }
+    }
     const evaluation = evaluateScheduledTask(
       { ...task, features: nextFeatures, status: "in_progress", progress: Number(task.progress ?? 0) },
       now,
@@ -1154,6 +1370,14 @@ export const holdTask = async (req, res) => {
       error: "Only a manager or the assigned employee can put this task on hold.",
     });
   }
+  const overdueLock = employeeOverdueViewOnlyError(accessible, {
+    id: actor.userId,
+    role,
+    name: actor.userName,
+  });
+  if (overdueLock) {
+    return res.status(403).json({ success: false, error: overdueLock });
+  }
   const result = await applyHoldChange(scope, req.params.id, (task) => putTaskOnHold(task.features, {
     reason: req.body?.reason,
     userId: actor.userId,
@@ -1182,6 +1406,14 @@ export const resumeTask = async (req, res) => {
       success: false,
       error: "Only a manager or the assigned employee can resume this task.",
     });
+  }
+  const overdueLock = employeeOverdueViewOnlyError(accessible, {
+    id: actor.userId,
+    role,
+    name: actor.userName,
+  });
+  if (overdueLock) {
+    return res.status(403).json({ success: false, error: overdueLock });
   }
   const result = await applyHoldChange(scope, req.params.id, (task) => resumeTaskHold(task.features, {
     userId: actor.userId,
@@ -1224,6 +1456,14 @@ export const submitTaskForReview = async (req, res) => {
     if (task.assgineeId !== userId) {
       return res.status(403).json({ success: false, error: "Only the assignee can submit this task for review." });
     }
+    const overdueLock = employeeOverdueViewOnlyError(task, {
+      id: userId,
+      role: scope.user?.role ?? req.session?.user?.role,
+      name: scope.user?.name ?? req.session?.user?.name,
+    });
+    if (overdueLock) {
+      return res.status(403).json({ success: false, error: overdueLock });
+    }
     if (String(task.status).toLowerCase() === "pending_review") {
       return res.status(400).json({ success: false, error: "This task is already pending review." });
     }
@@ -1236,7 +1476,7 @@ export const submitTaskForReview = async (req, res) => {
     }
 
     const gate = evaluateScheduledTask(task, new Date());
-    if (gate.scheduled && !gate.canUpdateProgress && gate.status !== "in_progress" && gate.status !== "overdue") {
+    if (gate.scheduled && !gate.canUpdateProgress && gate.status !== "in_progress") {
       return res.status(403).json({ success: false, error: gate.reason || "Cannot submit this task yet." });
     }
 
@@ -1323,13 +1563,12 @@ export const approveTask = async (req, res) => {
       reviewDecision: "approved",
     });
 
-    if (isDurationBasedProjectTask(task)) {
-      const approvedAt = now.toISOString();
-      nextFeatures = {
-        ...(objectFeatures(nextFeatures) || {}),
-        actualCompletedAt: approvedAt,
-      };
-    }
+    const approvedAt = now.toISOString();
+    const feat = objectFeatures(nextFeatures) || {};
+    nextFeatures = {
+      ...feat,
+      actualCompletedAt: feat.actualCompletedAt || approvedAt,
+    };
 
     const updated = await prisma.task.update({
       where: { id: task.id },
@@ -1429,10 +1668,14 @@ export const rejectTask = async (req, res) => {
       features: nextFeatures,
     };
     const evaluation = evaluateScheduledTask(draftForEval, now);
+    const rejectedStatus = evaluation.scheduled && evaluation.status === "overdue"
+      ? "overdue"
+      : "in_progress";
+  const rejectedProjectStatus = rejectedStatus === "overdue" ? "OVERDUE" : "IN_PROGRESS";
     let mergedFeatures = applyScheduledFeatures(nextFeatures, {
       ...evaluation,
-      status: "in_progress",
-      projectStatus: "IN_PROGRESS",
+      status: rejectedStatus,
+      projectStatus: rejectedProjectStatus,
     }, now);
     const schedulePayload = { ...(objectFeatures(mergedFeatures) || {}) };
     delete schedulePayload.actualCompletedAt;
@@ -1441,7 +1684,7 @@ export const rejectTask = async (req, res) => {
     const updated = await prisma.task.update({
       where: { id: task.id },
       data: {
-        status: "in_progress",
+        status: rejectedStatus,
         progress: submissionProgress,
         completedAt: null,
         extraTimeMinutes: nextExtra,
@@ -1537,6 +1780,10 @@ export const transferTask = async (req, res) => {
 
     if (!canTransferTask(actor, task)) {
       return res.status(403).json({ success: false, error: "You are not authorized to transfer this task" });
+    }
+    const overdueLock = employeeOverdueViewOnlyError(task, actor);
+    if (overdueLock) {
+      return res.status(403).json({ success: false, error: overdueLock });
     }
 
     if (String(task.status).toLowerCase() === "completed") {

@@ -98,11 +98,16 @@ export function normalizeTaskWriteStatus({
     if (nextStartDate && !Number.isNaN(nextStartDate.getTime()) && nextStartDate > now) {
       return { status: "pending", progress: Math.min(100, Math.max(0, nextProgress)) };
     }
-    if (nextDeadline && isTaskPastDeadline(nextDeadline, extraTimeMinutes)) {
+    if (
+      nextDeadline
+      && isTaskPastDeadline(nextDeadline, extraTimeMinutes)
+      && nextProgress < 100
+      && nextStatus !== "completed"
+    ) {
       return { status: "overdue", progress: Math.min(100, Math.max(0, nextProgress)) };
     }
-    if (nextStartDate && !Number.isNaN(nextStartDate.getTime()) && nextStartDate <= now) {
-      return { status: "in_progress", progress: Math.min(100, Math.max(0, nextProgress)) };
+    if (isManager && nextStatus === "completed" && nextProgress >= 100) {
+      return { status: "completed", progress: 100 };
     }
     return { status: "pending", progress: Math.min(100, Math.max(0, nextProgress)) };
   }
@@ -113,16 +118,6 @@ export function normalizeTaskWriteStatus({
 
   if (current === "pending_review" && nextProgress !== Number(currentProgress ?? 0)) {
     return { error: "Progress is locked while this task is pending review." };
-  }
-
-  if (
-    current === "overdue" &&
-    nextProgress !== Number(currentProgress ?? 0) &&
-    !hasActiveDeadlineExtension
-  ) {
-    return {
-      error: "Cannot update progress of an overdue task. Extra time must be granted first.",
-    };
   }
 
   if (nextStatus === "completed" && nextProgress < 100) {

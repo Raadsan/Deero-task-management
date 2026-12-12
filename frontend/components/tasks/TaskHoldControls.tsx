@@ -21,6 +21,8 @@ import {
 } from "@/lib/scheduled-task-window";
 import { useNow } from "@/lib/use-now";
 import { taskAssigneeId } from "@/lib/task-review";
+import { isEmployeeOverdueViewOnly } from "@/lib/task-overdue-employee";
+import { Task } from "@/lib/types";
 import { resolveTaskDisplayStatus } from "@/lib/utils";
 import { useState } from "react";
 import toast from "react-hot-toast";
@@ -71,11 +73,17 @@ export default function TaskHoldPanel({ task }: { task: HoldTask }) {
     ?? (session.data?.user as { id?: string } | undefined)?.id;
   const canManage = isScheduleManager(backendRole) || isScheduleManager(clientRole);
   const isAssignee = Boolean(userId && taskAssigneeId(task) === String(userId));
+  const actor = {
+    id: userId,
+    role: backendRole || clientRole,
+    name: backendSession?.data?.user?.name ?? session.data?.user?.name,
+  };
+  const overdueViewOnly = isEmployeeOverdueViewOnly(task as Task, actor, now);
   const hold = holdSnapshot(task.features, now);
   const statusKey = resolveTaskDisplayStatus(task, undefined, now).toLowerCase().replace(/\s+/g, "_");
   const onHold = statusKey === "on_hold" && hold.active;
-  const showResume = (canManage || isAssignee) && onHold;
-  const showHoldButton = (canManage || isAssignee) && statusKey === "in_progress" && !onHold;
+  const showResume = !overdueViewOnly && (canManage || isAssignee) && onHold;
+  const showHoldButton = !overdueViewOnly && (canManage || isAssignee) && statusKey === "in_progress" && !onHold;
   const finishedHolds = hold.history.filter((event) => event.action === "RESUME" || Boolean(event.resumeAt));
   const historyRows = onHold ? finishedHolds : (finishedHolds.length ? finishedHolds : hold.history);
   const showCard = onHold || hold.history.length > 0;

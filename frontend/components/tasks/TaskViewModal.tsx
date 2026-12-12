@@ -29,6 +29,7 @@ import {
 } from "@/lib/scheduled-task-window";
 import {
   durationTaskWorkingMinutes,
+  formatScheduleRemaining,
   formatScheduledTask,
   getTaskTableLabels,
   markTaskNotesSeen,
@@ -367,9 +368,58 @@ export default function TaskViewModal({ open, onOpenChange, task }: Props) {
                 </>
               ) : (
                 <>
-                  <InfoItem icon={Calendar} label="Scheduled Date" value={formatScheduledTask(currentTask)?.date || "N/A"} />
-                  <InfoItem icon={Clock} label="Start Time" value={String(formatScheduledTask(currentTask)?.time || "").split("–")[0]?.trim() || "N/A"} />
-                  <InfoItem icon={Clock} label="End Time" value={String(formatScheduledTask(currentTask)?.time || "").split("–")[1]?.trim() || "N/A"} />
+                  <InfoItem icon={Calendar} label="Start Date" value={formatScheduledTask(currentTask)?.date || "N/A"} />
+                  <InfoItem
+                    icon={Clock}
+                    label="Scheduled Start Time"
+                    value={
+                      currentTask.features
+                      && typeof currentTask.features === "object"
+                      && !Array.isArray(currentTask.features)
+                        ? String((currentTask.features as { startTime?: string }).startTime || "N/A")
+                        : "N/A"
+                    }
+                  />
+                  <InfoItem
+                    icon={Clock}
+                    label="Expected End"
+                    value={formatDurationExpectedEnd(currentTask.features) || "—"}
+                  />
+                  <InfoItem
+                    icon={Clock}
+                    label="Actual Start"
+                    value={
+                      durationTaskActualStart(currentTask.features)
+                        ? new Date(durationTaskActualStart(currentTask.features)).toLocaleString("en-US", {
+                            month: "short",
+                            day: "numeric",
+                            hour: "numeric",
+                            minute: "2-digit",
+                          })
+                        : "Not started"
+                    }
+                  />
+                  <InfoItem
+                    icon={Clock}
+                    label="Actual Completion"
+                    value={
+                      durationTaskActualEnd(currentTask.features, currentTask.completedAt)
+                        ? new Date(
+                            durationTaskActualEnd(currentTask.features, currentTask.completedAt),
+                          ).toLocaleString("en-US", {
+                            month: "short",
+                            day: "numeric",
+                            hour: "numeric",
+                            minute: "2-digit",
+                          })
+                        : "—"
+                    }
+                  />
+                  <InfoItem
+                    icon={Clock}
+                    label="Remaining / Late"
+                    value={formatScheduleRemaining(currentTask) || "—"}
+                  />
                 </>
               )
             ) : (

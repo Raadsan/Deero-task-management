@@ -1,3 +1,4 @@
+import { employeeOverdueViewOnlyError } from "./task-overdue-employee.js";
 import { objectFeatures } from "./scheduled-task-window.js";
 import { isScheduleManager } from "./scheduled-task-window.js";
 
@@ -180,6 +181,8 @@ export function settleReviewSubmission(features, { decision, reviewerId, reviewe
 export function assertEmployeeMayUpdateProgress(task, actor, { isManager }) {
   const status = normalizeDbStatus(task.status);
   if (isManager) return null;
+  const overdueError = employeeOverdueViewOnlyError(task, actor);
+  if (overdueError) return overdueError;
   if (task.assgineeId !== actor?.id) {
     return "Only the assigned employee can update progress on this task.";
   }
@@ -191,9 +194,6 @@ export function assertEmployeeMayUpdateProgress(task, actor, { isManager }) {
   }
   if (status === "on_hold") {
     return "This task is on hold. Progress updates are locked until a manager resumes it.";
-  }
-  if (status === "overdue") {
-    return "This task is overdue. A manager must grant extra time or reschedule before progress can be updated.";
   }
   return null;
 }

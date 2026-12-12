@@ -62,6 +62,7 @@ export type DraftTask = {
   durationMode?: SubDurationMode;
   scheduleMode?: SubScheduleMode;
   estimatedDurationMinutes?: number;
+  billingCycleIndex?: number;
 };
 
 const DEFAULT_DURATION_MINUTES = 60;
@@ -479,18 +480,79 @@ export type ApplyWeeklyDatesResult = {
   unchanged: boolean;
 };
 
+function taskBillingCycleIndex(task: DraftTask): number {
+  return Number.isFinite(task.billingCycleIndex) ? Number(task.billingCycleIndex) : 0;
+}
+
+export function filterTasksForBillingCycle(tasks: DraftTask[], cycleIndex: number): DraftTask[] {
+  return tasks.filter((task) => taskBillingCycleIndex(task) === cycleIndex);
+}
+
+export function ensureCycleDraftTasks(
+  services: DraftService[],
+  tasks: DraftTask[],
+  cycleIndex: number,
+): DraftTask[] {
+  let next = syncDraftTasks(services, tasks);
+  if (cycleIndex < 1) return next;
+
+  for (const service of services) {
+    for (const sub of service.subServices) {
+      const qty = Math.max(Number(sub.quantity) || 0, 0);
+      if (qty < 1) continue;
+      const inCycle = next.filter(
+        (task) =>
+          task.subServiceKey === sub.clientKey && !task.isExtra && taskBillingCycleIndex(task) === cycleIndex,
+      );
+      let needed = qty - inCycle.length;
+      if (needed <= 0) continue;
+      const template =
+        next.find((task) => task.subServiceKey === sub.clientKey && !task.isExtra) ?? null;
+      if (!template) continue;
+      const label = itemLabel(sub);
+      while (needed > 0) {
+        const slot = next.filter((task) => task.subServiceKey === sub.clientKey).length + 1;
+        next.push({
+          ...template,
+          id: undefined,
+          clientKey: `${sub.clientKey}-cyc${cycleIndex}-${slot}`,
+          name: `${label} ${String(slot).padStart(2, "0")}`,
+          billingCycleIndex: cycleIndex,
+          scheduledDate: "",
+          startTime: "",
+          endTime: "",
+          status: "PENDING",
+          isExtra: false,
+        });
+        needed -= 1;
+      }
+    }
+  }
+  return next;
+}
+
 export function applyWeeklyDatesToSubTasks(
   tasks: DraftTask[],
   subKey: string,
   dates: string[],
   sub?: DraftSubService,
-  options?: { defaultTimes?: { start: string; end: string }; replaceWeeklyDates?: boolean },
+  options?: {
+    defaultTimes?: { start: string; end: string };
+    replaceWeeklyDates?: boolean;
+    billingCycleIndex?: number;
+    cycleRange?: { start: string; end: string };
+  },
 ): ApplyWeeklyDatesResult {
   const defaultTimes = options?.defaultTimes ?? parseWorkingHoursWindow("09:00-17:00");
   const replaceWeeklyDates = options?.replaceWeeklyDates !== false;
+  const billingCycleIndex = options?.billingCycleIndex;
+  const cycleRange = options?.cycleRange;
 
   const ordered = tasks
     .filter((task) => task.subServiceKey === subKey && !task.isExtra)
+    .filter((task) =>
+      billingCycleIndex === undefined ? true : taskBillingCycleIndex(task) === billingCycleIndex,
+    )
     .sort((left, right) => slotIndex(left.clientKey) - slotIndex(right.clientKey));
 
   const dateByKey = new Map<string, string>();
@@ -500,6 +562,14 @@ export function applyWeeklyDatesToSubTasks(
   if (subWeekly && replaceWeeklyDates) {
     ordered.forEach((task, index) => {
       const existing = normalizeScheduledDateIso(task.scheduledDate);
+      if (
+        cycleRange &&
+        existing &&
+        (existing < cycleRange.start || existing > cycleRange.end)
+      ) {
+        dateByKey.set(task.clientKey, existing);
+        return;
+      }
       if (isProjectTaskScheduleLocked(task) && existing) {
         dateByKey.set(task.clientKey, existing);
         return;

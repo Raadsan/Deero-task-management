@@ -12,13 +12,14 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { editTask, submitTaskForReview } from "@/lib/apis/taskApi";
+import { editTask, startTask, submitTaskForReview } from "@/lib/apis/taskApi";
 import { TASK_STATUS_FILTER_OPTIONS } from "@/lib/task-status";
 import { ROUTES, SWR_CACH_KEYS } from "@/lib/constants";
 import {
   collectMyTaskClientFilterOptions,
   isBoardOnlyTask,
   matchesMyTaskClientFilter,
+  matchesMyTaskScheduleDateRange,
   matchesMyTaskTypeFilter,
   MY_TASK_TYPE_FILTER_OPTIONS,
   normalizeMyTasksList,
@@ -46,10 +47,12 @@ import {
   getTaskStatusBadgeClass,
 } from "@/lib/dashboard-ui";
 import { Task } from "@/lib/types";
+import { authClient } from "@/lib/auth-client";
 import { evaluateScheduledTask } from "@/lib/scheduled-task-window";
+import { isEmployeeOverdueViewOnly } from "@/lib/task-overdue-employee";
 import { useNow } from "@/lib/use-now";
 import { cn, formatScheduledTask, formatTaskDeadline, resolveTaskDisplayStatus } from "@/lib/utils";
-import { CalendarDays, Gauge, Eye, Plus, Search } from "lucide-react";
+import { CalendarDays, Gauge, Eye, Play, Plus, Search } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import toast from "react-hot-toast";
@@ -74,6 +77,12 @@ const compactInputClass =
 export default function MyTasksManagementPage() {
   // Live timer tick every 1 second keeps countdown and overdue timers live
   useLiveTimer(1000);
+  const session = authClient.useSession();
+  const actor = {
+    id: session.data?.user?.id,
+    role: (session.data?.user as { role?: string } | undefined)?.role,
+    name: session.data?.user?.name,
+  };
 
   const { data: tasksRaw, isLoading, mutate: mutateMyTasks } = useSWR(
     SWR_CACH_KEYS.myTasksList.key,
@@ -112,6 +121,8 @@ export default function MyTasksManagementPage() {
   const [statusFilter, setStatusFilter] = useState("all");
   const [taskTypeFilter, setTaskTypeFilter] = useState<MyTaskTypeFilter>("all");
   const [clientFilter, setClientFilter] = useState<MyTaskClientFilter>("all");
+  const [scheduleDateFrom, setScheduleDateFrom] = useState("");
+  const [scheduleDateTo, setScheduleDateTo] = useState("");
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [processTarget, setProcessTarget] = useState<Task | null>(null);
@@ -150,10 +161,21 @@ export default function MyTasksManagementPage() {
 
       const matchesTaskType = matchesMyTaskTypeFilter(task, taskTypeFilter);
       const matchesClient = matchesMyTaskClientFilter(task, clientFilter);
+      const matchesScheduleDates = matchesMyTaskScheduleDateRange(
+        task,
+        scheduleDateFrom,
+        scheduleDateTo,
+      );
 
-      return matchesSearch && matchesStatus && matchesTaskType && matchesClient;
+      return (
+        matchesSearch
+        && matchesStatus
+        && matchesTaskType
+        && matchesClient
+        && matchesScheduleDates
+      );
     });
-  }, [tasks, search, statusFilter, taskTypeFilter, clientFilter, now]);
+  }, [tasks, search, statusFilter, taskTypeFilter, clientFilter, scheduleDateFrom, scheduleDateTo, now]);
 
   const totalPages = Math.ceil(filteredTasks.length / pageSize) || 1;
   const paginatedTasks = useMemo(() => {
@@ -169,7 +191,7 @@ export default function MyTasksManagementPage() {
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [search, pageSize, statusFilter, taskTypeFilter, clientFilter]);
+  }, [search, pageSize, statusFilter, taskTypeFilter, clientFilter, scheduleDateFrom, scheduleDateTo]);
 
   useEffect(() => {
     if (clientFilter === "all") return;
@@ -179,6 +201,24 @@ export default function MyTasksManagementPage() {
 
   function openProcessDialog(task: Task) {
     setProcessTarget(task);
+  }
+
+  async function confirmStartTask(task: Task) {
+    setUpdatingTaskId(String(task.id));
+    try {
+      const result = await startTask(String(task.id));
+      if (!result.success) {
+        toast.error(result.errors?.message || "Could not start task");
+        return;
+      }
+      toast.success("Task started");
+      await mutate(SWR_CACH_KEYS.myTasks.key);
+      await mutate(SWR_CACH_KEYS.myTasksList.key);
+      await mutate(SWR_CACH_KEYS.myTasksToday.key);
+      await mutate(SWR_CACH_KEYS.myTasksBoard.key);
+    } finally {
+      setUpdatingTaskId(null);
+    }
   }
 
   async function confirmProcessTask(nextProgress: number, notes: string) {
@@ -295,6 +335,29 @@ export default function MyTasksManagementPage() {
             </select>
           </div>
 
+          <div className={cn("flex items-center gap-2", dashboardLabelClass)}>
+            <span>From</span>
+            <input
+              type="date"
+              aria-label="Schedule from date"
+              value={scheduleDateFrom}
+              onChange={(e) => setScheduleDateFrom(e.target.value)}
+              className={cn("w-[9.5rem]", compactSelectClass)}
+            />
+          </div>
+
+          <div className={cn("flex items-center gap-2", dashboardLabelClass)}>
+            <span>To</span>
+            <input
+              type="date"
+              aria-label="Schedule to date"
+              value={scheduleDateTo}
+              min={scheduleDateFrom || undefined}
+              onChange={(e) => setScheduleDateTo(e.target.value)}
+              className={cn("w-[9.5rem]", compactSelectClass)}
+            />
+          </div>
+
           <div className="min-w-4 flex-1" />
 
           <div className="group relative w-full sm:w-52">
@@ -378,6 +441,7 @@ export default function MyTasksManagementPage() {
                   paginatedTasks.map((task) => {
                     const displayStatus = resolveTaskDisplayStatus(task, undefined, now);
                     const progressGate = evaluateScheduledTask(task, now);
+                    const overdueViewOnly = isEmployeeOverdueViewOnly(task, actor, now);
                     const busy = updatingTaskId === String(task.id);
 
                     return (
@@ -509,18 +573,32 @@ export default function MyTasksManagementPage() {
                                 </span>
                               ) : null}
                             </Button>
-                            {!progressGate.canStartTask ? (
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="sm"
-                                title={progressGate.canUpdateProgress ? "Update progress" : progressGate.reason}
-                                disabled={busy || !progressGate.canUpdateProgress}
-                                onClick={() => openProcessDialog(task)}
-                                className={cn(actionBtnView, !progressGate.canUpdateProgress && "cursor-not-allowed opacity-40")}
-                              >
-                                <Gauge className="size-4" />
-                              </Button>
+                            {!overdueViewOnly ? (
+                              progressGate.canStartTask ? (
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  title="Start task"
+                                  disabled={busy}
+                                  onClick={() => confirmStartTask(task)}
+                                  className={actionBtnView}
+                                >
+                                  <Play className="size-4" />
+                                </Button>
+                              ) : (
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  title={progressGate.canUpdateProgress ? "Update progress" : progressGate.reason}
+                                  disabled={busy || !progressGate.canUpdateProgress}
+                                  onClick={() => openProcessDialog(task)}
+                                  className={cn(actionBtnView, !progressGate.canUpdateProgress && "cursor-not-allowed opacity-40")}
+                                >
+                                  <Gauge className="size-4" />
+                                </Button>
+                              )
                             ) : null}
                           </div>
                         </TableCell>

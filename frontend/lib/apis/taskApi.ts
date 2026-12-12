@@ -48,7 +48,13 @@ export async function createTask(task: any): Promise<ActionResponse> {
         revalidatePath(ROUTES["my-tasks-board"]);
         revalidatePath(ROUTES["my-tasks-today"]);
       }
-      return { success: true, data: response.data.data };
+      return {
+        success: true,
+        data: response.data.data,
+        meta: {
+          count: Array.isArray(response.data.createdTasks) ? response.data.createdTasks.length : 1,
+        },
+      };
     }
     return { success: false, errors: { message: response.data.error } };
   } catch (error) {

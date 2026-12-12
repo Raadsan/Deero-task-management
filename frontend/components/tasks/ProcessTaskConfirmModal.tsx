@@ -19,7 +19,9 @@ import {
 import { formatStatusLabel } from "@/lib/dashboard-ui";
 import { taskTitle } from "@/lib/my-task-filters";
 import { Task } from "@/lib/types";
+import { authClient } from "@/lib/auth-client";
 import { evaluateScheduledTask } from "@/lib/scheduled-task-window";
+import { isEmployeeOverdueViewOnly } from "@/lib/task-overdue-employee";
 import { useNow } from "@/lib/use-now";
 import { cn, formatTaskDeadline, getTaskTableLabels, resolveTaskDisplayStatus } from "@/lib/utils";
 import { useBranchTheme } from "@/components/branding/BranchThemeProvider";
@@ -69,6 +71,12 @@ export default function ProcessTaskConfirmModal({
 }: Props) {
   const { primaryColor } = useBranchTheme();
   const now = useNow();
+  const session = authClient.useSession();
+  const actor = {
+    id: session.data?.user?.id,
+    role: (session.data?.user as { role?: string } | undefined)?.role,
+    name: session.data?.user?.name,
+  };
   const [progress, setProgress] = useState(0);
   const [notes, setNotes] = useState("");
 
@@ -90,8 +98,13 @@ export default function ProcessTaskConfirmModal({
     : task
       ? resolveTaskDisplayStatus(task, undefined, now) === "overdue"
       : false;
+  const overdueViewOnly = task ? isEmployeeOverdueViewOnly(task, actor, now) : false;
   const progressLocked =
-    scheduleLocked || awaitingReview || (!scheduleGate.scheduled && isOverdue);
+    overdueViewOnly
+    || awaitingReview
+    || String(task?.status || "").toLowerCase() === "completed"
+    || (Number(progress) < 100 && scheduleLocked)
+    || (Number(progress) < 100 && !scheduleGate.scheduled && isOverdue);
   const extraMinutes = Number(task?.extraTimeMinutes ?? 0);
   const hasExtraTime = extraMinutes > 0;
 
@@ -220,12 +233,17 @@ export default function ProcessTaskConfirmModal({
             ) : null}
 
             {/* Overdue Warning */}
-            {!scheduleGate.scheduled && isOverdue ? (
-              <div className="flex items-center gap-2.5 rounded-xl border border-red-200 bg-red-50 p-3 text-xs font-semibold text-red-800">
+            {overdueViewOnly ? (
+              <div className="flex items-center gap-2.5 rounded-xl border border-red-200 bg-red-50 p-3 text-xs font-semibold text-red-900">
                 <Lock className="size-4 shrink-0 text-red-600" />
                 <span>
-                  Task is overdue and deadline has ended. Progress updates are locked until extra time is added by your manager.
+                  This task is overdue. You can view details only. Contact a manager or authorized assigner to reschedule or reopen it.
                 </span>
+              </div>
+            ) : isOverdue ? (
+              <div className="flex items-center gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs font-semibold text-amber-900">
+                <Clock className="size-4 shrink-0 text-amber-700" />
+                <span>Past expected end. A manager can adjust the schedule or complete this task.</span>
               </div>
             ) : null}
 

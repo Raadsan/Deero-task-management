@@ -154,9 +154,11 @@ export function getTaskDetailScheduleDisplay(task: Task): TaskDetailScheduleDisp
     const features = objectFeatures(task.features) || {};
     const scheduledDate = String(features.scheduledDate || "").slice(0, 10);
     const originalEndDate = String(features.originalEndDate || scheduledDate).slice(0, 10);
-    const originalEndTime = String(features.originalEndTime || features.endTime || "").slice(0, 5);
-    const endDate = String(features.endDate || scheduledDate).slice(0, 10);
-    const endTime = String(features.endTime || "").slice(0, 5);
+    const originalEndTime = String(
+      features.originalEndTime || features.expectedEndTime || features.endTime || "",
+    ).slice(0, 5);
+    const endDate = String(features.expectedEndDate || features.endDate || scheduledDate).slice(0, 10);
+    const endTime = String(features.expectedEndTime || features.endTime || "").slice(0, 5);
 
     return {
       originalDueDate: formatStoredZonedEnd(originalEndDate, originalEndTime, 0),

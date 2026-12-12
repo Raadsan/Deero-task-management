@@ -19,6 +19,8 @@ import {
   DraftService,
   DraftTask,
   effectiveDurationMode,
+  ensureCycleDraftTasks,
+  filterTasksForBillingCycle,
   formatDurationLabel,
   formatIsoDate,
   hasScheduledDate,
@@ -40,10 +42,16 @@ import {
   PROJECT_REGISTRATION_SCHEDULE_OPTIONS,
   zonedNowParts,
 } from "@/lib/scheduled-task-window";
-import { resolveGenerateRangeForCalendarMonth, type ProjectCycleRange } from "@/lib/project-cycles";
+import {
+  currentContractCycleIndex,
+  isDateInInclusiveRange,
+  resolveGenerateRangeForCalendarMonth,
+  resolveGenerateRangeForContractCycle,
+  type ProjectCycleRange,
+} from "@/lib/project-cycles";
 import { useNow } from "@/lib/use-now";
 import { cn } from "@/lib/utils";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 const PALETTE = [
   "bg-rose-100 text-rose-800",
@@ -90,13 +98,59 @@ function staffName(staff: Staff[], id: string) {
   return staff.find((person) => person.id === id)?.name || "Unassigned";
 }
 
-/** Viewed month is independent of contract/project start — default to today in app timezone. */
 function initialCalendarMonth(): Date {
   const today = zonedNowParts().date;
   const parsed = parseIsoDate(today);
   if (parsed) return new Date(parsed.getFullYear(), parsed.getMonth(), 1);
   const now = new Date();
   return new Date(now.getFullYear(), now.getMonth(), 1);
+}
+
+function buildContractCycleCells(cycleStart: string, cycleEnd: string): Array<{ date: string; inCycle: boolean }> {
+  const start = parseIsoDate(cycleStart);
+  const end = parseIsoDate(cycleEnd);
+  if (!start || !end || cycleStart > cycleEnd) return [];
+  const cursor = new Date(start);
+  cursor.setDate(cursor.getDate() - cursor.getDay());
+  const cells: Array<{ date: string; inCycle: boolean }> = [];
+  let guard = 0;
+  while (guard++ < 200) {
+    const iso = formatIsoDate(cursor);
+    cells.push({
+      date: iso,
+      inCycle: isDateInInclusiveRange(iso, cycleStart, cycleEnd),
+    });
+    if (iso > cycleEnd && cursor.getDay() === 6) break;
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  while (cells.length % 7 !== 0) {
+    cursor.setDate(cursor.getDate() + 1);
+    const iso = formatIsoDate(cursor);
+    cells.push({
+      date: iso,
+      inCycle: isDateInInclusiveRange(iso, cycleStart, cycleEnd),
+    });
+  }
+  return cells;
+}
+
+function resolveInitialCycleIndex(
+  cycles: ProjectCycleRange[],
+  tasks: DraftTask[],
+  todayIso: string,
+): number {
+  if (!cycles.length) return 0;
+  const dated = tasks
+    .map((task) => normalizeScheduledDateIso(task.scheduledDate))
+    .filter(Boolean)
+  .sort();
+  if (dated.length) {
+    const hit = cycles.findIndex((cycle) =>
+      isDateInInclusiveRange(dated[0], cycle.startDate, cycle.endDate),
+    );
+    if (hit >= 0) return hit;
+  }
+  return currentContractCycleIndex(cycles, todayIso);
 }
 
 function buildMonthCells(cursor: Date) {
@@ -140,8 +194,33 @@ export default function ProjectSchedulePlanner({
 }: Props) {
   const now = useNow();
   const todayParts = zonedNowParts(now);
+  const contractCycles = monthly && generationCycles.length ? generationCycles : [];
+  const [cycleIndex, setCycleIndex] = useState(0);
+  const [cycleBooted, setCycleBooted] = useState(false);
   const [cursor, setCursor] = useState(initialCalendarMonth);
   const [selectedDate, setSelectedDate] = useState(() => zonedNowParts(now).date);
+
+  const cycleSignature = contractCycles.map((cycle) => `${cycle.startDate}:${cycle.endDate}`).join("|");
+
+  useEffect(() => {
+    setCycleBooted(false);
+  }, [cycleSignature]);
+
+  useEffect(() => {
+    if (!contractCycles.length || cycleBooted) return;
+    const idx = resolveInitialCycleIndex(contractCycles, tasks, todayParts.date);
+    setCycleIndex(idx);
+    const cycle = contractCycles[idx];
+    if (cycle) {
+      const open = cycle.startDate > todayParts.date ? cycle.startDate : todayParts.date;
+      const pick =
+        open >= cycle.startDate && open <= cycle.endDate
+          ? open
+          : cycle.startDate;
+      setSelectedDate(pick);
+    }
+    setCycleBooted(true);
+  }, [contractCycles, tasks, todayParts.date, cycleBooted]);
   const [view, setView] = useState<"calendar" | "list">("calendar");
   const [serviceFilter, setServiceFilter] = useState("");
   const [employeeFilter, setEmployeeFilter] = useState("");
@@ -152,12 +231,26 @@ export default function ProjectSchedulePlanner({
   const [focusKey, setFocusKey] = useState("");
   const editorRef = useRef<HTMLDivElement>(null);
 
-  const rangeStart = startDate;
-  const rangeEnd = endDate || startDate;
-  const cells = buildMonthCells(cursor);
+  const selectedCycle = contractCycles[cycleIndex] ?? null;
+  const rangeStart = monthly && selectedCycle ? selectedCycle.startDate : startDate;
+  const rangeEnd =
+    monthly && selectedCycle ? selectedCycle.endDate : endDate || startDate;
+  const cycleTasks = useMemo(() => {
+    if (!monthly || !contractCycles.length) return tasks;
+    return filterTasksForBillingCycle(tasks, cycleIndex);
+  }, [tasks, monthly, contractCycles.length, cycleIndex]);
+  const cells =
+    monthly && selectedCycle
+      ? buildContractCycleCells(selectedCycle.startDate, selectedCycle.endDate)
+      : buildMonthCells(cursor);
+  const headerLabel =
+    monthly && selectedCycle
+      ? `${selectedCycle.label} (${selectedCycle.startDate} – ${selectedCycle.endDate})`
+      : cursor.toLocaleString(undefined, { month: "long", year: "numeric" });
   const tasksByDate = useMemo(() => {
     const map = new Map<string, DraftTask[]>();
-    tasks.forEach((task) => {
+    const source = monthly && contractCycles.length ? cycleTasks : tasks;
+    source.forEach((task) => {
       const day = normalizeScheduledDateIso(task.scheduledDate);
       if (!day) return;
       const list = map.get(day) ?? [];
@@ -165,7 +258,7 @@ export default function ProjectSchedulePlanner({
       map.set(day, list);
     });
     return map;
-  }, [tasks]);
+  }, [tasks, cycleTasks, monthly, contractCycles.length]);
 
   const warnings = useMemo(() => {
     const messages = new Map<string, string[]>();
@@ -208,6 +301,23 @@ export default function ProjectSchedulePlanner({
     onTasksChange(tasks.map((task) => (task.clientKey === clientKey ? { ...task, ...patch } : task)));
   }
 
+  function assertDateSchedulable(date: string): boolean {
+    if (!date) return true;
+    if (monthly && selectedCycle && !isDateInInclusiveRange(date, selectedCycle.startDate, selectedCycle.endDate)) {
+      toast.error(`Choose a date within ${selectedCycle.label} (${selectedCycle.startDate} – ${selectedCycle.endDate}).`);
+      return false;
+    }
+    if (rangeEnd && date > rangeEnd) {
+      toast.error("That date is after the contract end date.");
+      return false;
+    }
+    if (rangeStart && date < rangeStart) {
+      toast.error("That date is before the contract start date.");
+      return false;
+    }
+    return true;
+  }
+
   function applyScheduledDate(clientKey: string, date: string) {
     if (!date) {
       patchTask(clientKey, { scheduledDate: "" });
@@ -217,6 +327,7 @@ export default function ProjectSchedulePlanner({
       toast.error(FRIDAY_NON_WORKING_DAY_MESSAGE);
       return;
     }
+    if (!assertDateSchedulable(date)) return;
     patchTask(clientKey, { scheduledDate: date });
   }
 
@@ -226,6 +337,7 @@ export default function ProjectSchedulePlanner({
       toast.error(FRIDAY_NON_WORKING_DAY_MESSAGE);
       return;
     }
+    if (!assertDateSchedulable(date)) return;
     patchTask(clientKey, { scheduledDate: date });
     setPlaceKey("");
     setFocusKey(clientKey);
@@ -250,6 +362,15 @@ export default function ProjectSchedulePlanner({
     if (day.startsWith(monthKey)) setSelectedDate(day);
   }
 
+  function showContractCycle(offset: number) {
+    if (!contractCycles.length) return;
+    const next = Math.min(Math.max(0, cycleIndex + offset), contractCycles.length - 1);
+    setCycleIndex(next);
+    setMoreDate(null);
+    const cycle = contractCycles[next];
+    if (cycle) setSelectedDate(cycle.startDate);
+  }
+
   function openTask(date: string, clientKey: string) {
     setSelectedDate(date);
     setFocusKey(clientKey);
@@ -263,9 +384,10 @@ export default function ProjectSchedulePlanner({
     service.subServices
       .filter((sub) => sub.name.trim() || Number(sub.quantity) > 0)
       .map((sub) => {
-        const items = tasks.filter((task) => task.subServiceKey === sub.clientKey && !task.isExtra);
+        const pool = monthly && contractCycles.length ? cycleTasks : tasks;
+        const items = pool.filter((task) => task.subServiceKey === sub.clientKey && !task.isExtra);
         const qty = Math.max(Number(sub.quantity) || 0, items.length);
-        const scheduling = subServiceSchedulingStatus(tasks, sub);
+        const scheduling = subServiceSchedulingStatus(pool, sub);
         return {
           key: sub.clientKey,
           name: sub.name.trim() || "Item",
@@ -279,7 +401,8 @@ export default function ProjectSchedulePlanner({
       }),
   );
 
-  const filtered = tasks
+  const listTasks = monthly && contractCycles.length ? cycleTasks : tasks;
+  const filtered = listTasks
     .filter((task) => (serviceFilter ? task.serviceId === serviceFilter : true))
     .filter((task) => (employeeFilter ? task.assigneeId === employeeFilter : true))
     .slice()
@@ -302,8 +425,7 @@ export default function ProjectSchedulePlanner({
     }
   }
 
-  const unscheduled = tasks.filter((task) => !isTaskScheduleComplete(task, subForTask(services, task)));
-  const monthLabel = cursor.toLocaleString(undefined, { month: "long", year: "numeric" });
+  const unscheduled = listTasks.filter((task) => !isTaskScheduleComplete(task, subForTask(services, task)));
 
   function applyWeeklyPattern(subKey: string) {
     const sub = services.flatMap((service) => service.subServices).find((item) => item.clientKey === subKey);
@@ -319,28 +441,46 @@ export default function ProjectSchedulePlanner({
       return;
     }
     const periodEnd = generationEnd || endDate || "";
-    const monthRange = resolveGenerateRangeForCalendarMonth(
-      cursor.getFullYear(),
-      cursor.getMonth(),
-      generationStart || startDate,
-      periodEnd,
-      generationCycles,
-      monthly,
-    );
+    const monthRange =
+      monthly && contractCycles.length
+        ? resolveGenerateRangeForContractCycle(
+            cycleIndex,
+            contractCycles,
+            generationStart || startDate,
+            periodEnd,
+          )
+        : resolveGenerateRangeForCalendarMonth(
+            cursor.getFullYear(),
+            cursor.getMonth(),
+            generationStart || startDate,
+            periodEnd,
+            generationCycles,
+            monthly,
+          );
     if (!monthRange) {
-      toast.error("This calendar month is outside the project or monthly cycle. Change the month or project dates.");
+      toast.error("This cycle is outside the contract dates. Check the contract start and end dates.");
       return;
     }
-    const { start: rangeStart, end: rangeEnd, monthLabel: generateMonthLabel } = monthRange;
-    const syncedTasks = syncDraftTasks(services, tasks);
-    const contractTasks = syncedTasks.filter((task) => task.subServiceKey === subKey && !task.isExtra);
+    const { start: genStart, end: genEnd, monthLabel: generateMonthLabel } = monthRange;
+    let syncedTasks = syncDraftTasks(services, tasks);
+    if (monthly && contractCycles.length) {
+      syncedTasks = ensureCycleDraftTasks(services, syncedTasks, cycleIndex);
+    }
+    const contractTasks = syncedTasks.filter(
+      (task) =>
+        task.subServiceKey === subKey &&
+        !task.isExtra &&
+        (monthly && contractCycles.length
+          ? (task.billingCycleIndex ?? 0) === cycleIndex
+          : true),
+    );
     const configuredQty = Number(sub.quantity);
     const qty = Math.max(Number.isFinite(configuredQty) && configuredQty > 0 ? configuredQty : 0, contractTasks.length);
     if (qty < 1) {
       toast.error("Set a quantity greater than zero on the Services tab.");
       return;
     }
-    const dates = collectWeekdayDates(rangeStart, rangeEnd, weekdays, qty);
+    const dates = collectWeekdayDates(genStart, genEnd, weekdays, qty);
     if (dates.length < qty) {
       toast.error(
         `Only ${dates.length} matching ${weekdays.map((day) => WEEKDAY_SHORT[day]).join("/")} day(s) in range — need ${qty}. Adjust quantity or extend the project/cycle dates.`,
@@ -354,6 +494,8 @@ export default function ProjectSchedulePlanner({
     const result = applyWeeklyDatesToSubTasks(syncedTasks, subKey, dates, sub, {
       defaultTimes: parseWorkingHoursWindow(hours),
       replaceWeeklyDates: true,
+      billingCycleIndex: monthly && contractCycles.length ? cycleIndex : undefined,
+      cycleRange: { start: genStart, end: genEnd },
     });
     onTasksChange(result.tasks);
     const assignedForSub = result.tasks.filter(
@@ -420,7 +562,9 @@ export default function ProjectSchedulePlanner({
         <div className="rounded-lg border border-zinc-200 p-4">
           <p className="mb-2 text-xs font-medium uppercase tracking-wide text-zinc-500">Recurring weekly schedule</p>
           <p className="mb-3 text-sm text-zinc-500">
-            Generate dates for the month shown on the calendar (use Previous/Next), up to each sub&apos;s quantity. Review and adjust before saving.
+            {monthly && contractCycles.length
+              ? "Generate dates for the contract cycle shown on the calendar (Previous cycle / Next cycle), up to each sub's quantity. Other cycles are not changed."
+              : "Generate dates for the month shown on the calendar (use Previous/Next), up to each sub's quantity. Review and adjust before saving."}
           </p>
           <div className="space-y-2">
             {services.flatMap((service) =>
@@ -498,9 +642,27 @@ export default function ProjectSchedulePlanner({
       {view === "calendar" ? (
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <Button type="button" variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={() => showMonth(-1)}>Previous</Button>
-            <h3 className="text-sm font-medium">{monthLabel}</h3>
-            <Button type="button" variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={() => showMonth(1)}>Next</Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 px-2 text-xs"
+              disabled={monthly ? cycleIndex <= 0 : false}
+              onClick={() => (monthly && contractCycles.length ? showContractCycle(-1) : showMonth(-1))}
+            >
+              {monthly && contractCycles.length ? "Previous cycle" : "Previous"}
+            </Button>
+            <h3 className="text-center text-sm font-medium">{headerLabel}</h3>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 px-2 text-xs"
+              disabled={monthly ? cycleIndex >= contractCycles.length - 1 : false}
+              onClick={() => (monthly && contractCycles.length ? showContractCycle(1) : showMonth(1))}
+            >
+              {monthly && contractCycles.length ? "Next cycle" : "Next"}
+            </Button>
           </div>
           <div className="grid grid-cols-7 gap-1 text-center text-[10px] font-medium text-zinc-500 sm:gap-1.5 sm:text-[11px]">
             {WEEKDAY_SHORT.map((day, index) => (
@@ -511,6 +673,8 @@ export default function ProjectSchedulePlanner({
           </div>
           <div className="grid grid-cols-7 gap-1 sm:gap-1.5">
             {cells.map((cell) => {
+              const inCycle =
+                "inCycle" in cell ? Boolean(cell.inCycle) : "inMonth" in cell ? Boolean(cell.inMonth) : true;
               const dayTasksForCell = tasksByDate.get(cell.date) ?? [];
               const visibleTasks = dayTasksForCell.slice(0, 2);
               const hiddenCount = dayTasksForCell.length - visibleTasks.length;
@@ -522,9 +686,10 @@ export default function ProjectSchedulePlanner({
                 <div key={cell.date} className={cn("relative min-w-0", moreDate === cell.date && "z-30")}>
                   <div
                     role="button"
-                    tabIndex={0}
-                    onClick={() => chooseDay(cell.date)}
+                    tabIndex={inCycle ? 0 : -1}
+                    onClick={() => inCycle && chooseDay(cell.date)}
                     onKeyDown={(event) => {
+                      if (!inCycle) return;
                       if (event.key === "Enter" || event.key === " ") {
                         event.preventDefault();
                         chooseDay(cell.date);
@@ -533,16 +698,16 @@ export default function ProjectSchedulePlanner({
                     className={cn(
                       "h-[84px] overflow-hidden rounded-md border p-1 text-left sm:h-[96px] sm:p-1.5",
                       selectedDate === cell.date ? "border-primary ring-1 ring-primary" : "border-zinc-200",
-                      cell.inMonth ? "bg-white" : "bg-zinc-50 text-zinc-400",
+                      inCycle ? "bg-white" : "bg-zinc-50 text-zinc-400",
                       !inRange && "opacity-60",
                       cell.date < todayParts.date && "opacity-70",
-                      isFridayOff && cell.inMonth && "bg-zinc-100",
+                      isFridayOff && inCycle && "bg-zinc-100",
                       !working && !isFridayOff && "bg-zinc-50",
                     )}
                   >
                     <div className="flex items-center justify-between gap-0.5 text-[10px] font-medium leading-none sm:text-[11px]">
                       <span>{Number(cell.date.slice(8))}</span>
-                      {isFridayOff && cell.inMonth ? (
+                      {isFridayOff && inCycle ? (
                         <span className="truncate text-[8px] font-semibold uppercase text-zinc-500 sm:text-[9px]">OFF</span>
                       ) : null}
                     </div>

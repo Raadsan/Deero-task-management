@@ -18,7 +18,7 @@ function addDays(iso: string, days: number) {
   return `${year}-${month}-${day}`;
 }
 
-export type ProjectCycleRange = { label: string; startDate: string; endDate: string };
+export type ProjectCycleRange = { id?: string; label: string; startDate: string; endDate: string };
 
 /** Consecutive monthly windows from the contract start through the contract end. */
 export function buildMonthlyCycles(startDate: string, endDate: string): ProjectCycleRange[] {
@@ -92,10 +92,59 @@ function clipIsoRange(
   return { start, end };
 }
 
+export function isDateInInclusiveRange(iso: string, rangeStart: string, rangeEnd: string): boolean {
+  const day = normalizeCalendarIsoDate(iso);
+  const start = normalizeCalendarIsoDate(rangeStart);
+  const end = normalizeCalendarIsoDate(rangeEnd);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end)) {
+    return false;
+  }
+  return day >= start && day <= end;
+}
+
+/** Index of the contract cycle containing `iso`, or -1. */
+export function cycleIndexForDate(cycles: ProjectCycleRange[], iso: string): number {
+  const day = normalizeCalendarIsoDate(iso);
+  if (!day || !cycles.length) return -1;
+  return cycles.findIndex((cycle) => isDateInInclusiveRange(day, cycle.startDate, cycle.endDate));
+}
+
+/** Active contract cycle for scheduling (today, or last cycle if past end). */
+export function currentContractCycleIndex(cycles: ProjectCycleRange[], todayIso: string): number {
+  if (!cycles.length) return 0;
+  const today = normalizeCalendarIsoDate(todayIso);
+  const open = cycleIndexForDate(cycles, today);
+  if (open >= 0) return open;
+  if (today < cycles[0].startDate) return 0;
+  return cycles.length - 1;
+}
+
+/** Task generation / weekly pattern range for the selected contract cycle. */
+export function resolveGenerateRangeForContractCycle(
+  cycleIndex: number,
+  cycles: ProjectCycleRange[],
+  projectStart: string,
+  projectEnd: string,
+): { start: string; end: string; monthLabel: string } | null {
+  const cycle = cycles[cycleIndex];
+  if (!cycle) return null;
+  const pStart = normalizeCalendarIsoDate(projectStart);
+  const pEnd = normalizeCalendarIsoDate(projectEnd);
+  let start = normalizeCalendarIsoDate(cycle.startDate);
+  let end = normalizeCalendarIsoDate(cycle.endDate);
+  if (pStart && start < pStart) start = pStart;
+  if (pEnd && pEnd >= start && end > pEnd) end = pEnd;
+  if (start > end) return null;
+  return {
+    start,
+    end,
+    monthLabel: `${cycle.label} · ${start} – ${end}`,
+  };
+}
+
 /**
- * Date range for weekly task generation on the Schedule tab.
- * Uses the **calendar month** on screen (e.g. Dec 1–31), clipped to project start/end.
- * Contract billing cycles (e.g. 15th→14th) are separate — used for invoices/tasks cycleId, not here.
+ * One-time projects: calendar month clipped to project dates.
+ * Monthly projects use {@link resolveGenerateRangeForContractCycle} instead.
  */
 export function resolveGenerateRangeForCalendarMonth(
   calendarYear: number,

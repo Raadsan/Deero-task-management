@@ -291,6 +291,17 @@ export function clientBranchWhere(scope) {
           some: { service: { portfolioId } },
         },
       },
+      {
+        projects: {
+          some: {
+            archived: false,
+            OR: [
+              { portfolioId },
+              { serviceLinks: { some: { service: { portfolioId } } } },
+            ],
+          },
+        },
+      },
     ],
   };
 }

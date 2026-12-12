@@ -11,31 +11,18 @@ export type TaskFormClientOption = {
   id: string;
   institution: string;
   pendingServices: Array<{
-    agreementId: string;
+    agreementId: string | null;
+    projectId?: string | null;
+    serviceId?: string | null;
+    serviceCode?: string | null;
+    subServiceId?: string | null;
+    source?: "agreement" | "project" | "catalog";
     label: string;
     serviceName: string;
     subServiceName: string;
     features: string[];
   }>;
 };
-
-function resolveAgreementService(client: any, agreement: any) {
-  return (
-    agreement.service ??
-    client.clientService?.find(
-      (item: any) => item.serviceId === agreement.serviceId,
-    )?.service
-  );
-}
-
-function resolveAgreementSubService(client: any, agreement: any) {
-  return (
-    agreement.subService ??
-    client.clientSubService?.find(
-      (item: any) => item.subServiceId === agreement.subServiceId,
-    )?.subService
-  );
-}
 
 export async function getTaskFormClientsByBranch(
   portfolioId: string,
@@ -45,68 +32,32 @@ export async function getTaskFormClientsByBranch(
       return { success: true, data: [] };
     }
 
-    const response = await api.get("/api/clients");
+    const response = await api.get("/api/tasks/form/clients", {
+      params: { portfolioId },
+    });
     if (!response.data.success) {
-      return { success: false, errors: { message: "Failed to fetch clients" } };
+      return {
+        success: false,
+        errors: { message: response.data.error || "Failed to load clients" },
+      };
     }
 
-    const clients = (response.data.data as any[])
-      .map((client) => {
-        const pendingServices = (client.serviceAgreements ?? [])
-          .map((agreement: any) => {
-            const service = resolveAgreementService(client, agreement);
-            const subService = resolveAgreementSubService(client, agreement);
-            const agreementBranchId =
-              service?.portfolioId ?? service?.portfolio?.id ?? null;
-            const serviceStatus = agreement.serviceStatus ?? "pending";
-
-            if (serviceStatus === "completed") return null;
-            if (agreementBranchId !== portfolioId) return null;
-
-            const serviceName = service?.serviceName ?? "";
-            const subServiceName = subService?.name ?? "";
-            if (!serviceName) return null;
-
-            const label = subServiceName
-              ? `${serviceName} — ${subServiceName}`
-              : serviceName;
-
-            let featuresList: string[] = [];
-            const rawFeatures = agreement.contractFeatures ?? subService?.features ?? [];
-            if (Array.isArray(rawFeatures)) {
-              featuresList = rawFeatures.map((f: any) =>
-                typeof f === "string" ? f : f?.name ?? f?.title ?? String(f),
-              );
-            } else if (typeof rawFeatures === "string") {
-              try {
-                const parsed = JSON.parse(rawFeatures);
-                if (Array.isArray(parsed)) {
-                  featuresList = parsed.map((f: any) =>
-                    typeof f === "string" ? f : f?.name ?? f?.title ?? String(f),
-                  );
-                }
-              } catch {}
-            }
-
-            return {
-              agreementId: agreement.id,
-              label,
-              serviceName,
-              subServiceName,
-              features: featuresList,
-            };
-          })
-          .filter(Boolean) as TaskFormClientOption["pendingServices"];
-
-        if (!pendingServices.length) return null;
-
-        return {
-          id: String(client.id),
-          institution: client.institution,
-          pendingServices,
-        };
-      })
-      .filter(Boolean) as TaskFormClientOption[];
+    const clients = (response.data.data as TaskFormClientOption[]).map((client) => ({
+      id: String(client.id),
+      institution: client.institution,
+      pendingServices: (client.pendingServices ?? []).map((service) => ({
+        agreementId: service.agreementId ?? null,
+        projectId: service.projectId ?? null,
+        serviceId: service.serviceId ?? null,
+        serviceCode: service.serviceCode ?? null,
+        subServiceId: service.subServiceId ?? null,
+        source: service.source,
+        label: service.label,
+        serviceName: service.serviceName,
+        subServiceName: service.subServiceName,
+        features: Array.isArray(service.features) ? service.features : [],
+      })),
+    }));
 
     return { success: true, data: clients };
   } catch (error) {

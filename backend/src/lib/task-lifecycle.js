@@ -77,7 +77,7 @@ export function evaluateTaskLifecycle(task, now = new Date()) {
     };
   }
 
-  if (hasStart && moment >= start) {
+  if (hasStart && moment >= start && dbStatus === "in_progress") {
     return {
       displayStatus: "in_progress",
       persistStatus: "in_progress",

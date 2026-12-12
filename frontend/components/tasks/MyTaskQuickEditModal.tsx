@@ -21,7 +21,9 @@ import {
 import { formatStatusLabel } from "@/lib/dashboard-ui";
 import { taskTitle } from "@/lib/my-task-filters";
 import { Task } from "@/lib/types";
+import { authClient } from "@/lib/auth-client";
 import { evaluateScheduledTask } from "@/lib/scheduled-task-window";
+import { isEmployeeOverdueViewOnly } from "@/lib/task-overdue-employee";
 import { useNow } from "@/lib/use-now";
 import { hasTransferHistory, transferProgressFloor } from "@/lib/task-transfer";
 import { cn, formatTaskDeadline, resolveTaskDisplayStatus } from "@/lib/utils";
@@ -48,6 +50,12 @@ export default function MyTaskQuickEditModal({
 }: Props) {
   const { mutate } = useSWRConfig();
   const now = useNow();
+  const session = authClient.useSession();
+  const actor = {
+    id: session.data?.user?.id,
+    role: (session.data?.user as { role?: string } | undefined)?.role,
+    name: session.data?.user?.name,
+  };
   const [progress, setProgress] = useState(0);
   const [notes, setNotes] = useState("");
   const [saving, setSaving] = useState(false);
@@ -101,9 +109,18 @@ export default function MyTaskQuickEditModal({
   }
 
   const scheduleGate = evaluateScheduledTask(task, now);
-  const scheduleLocked = Boolean(task) && scheduleGate.scheduled && !scheduleGate.canUpdateProgress;
-  const deadlineLocked = Boolean(task) && !scheduleGate.scheduled && resolveTaskDisplayStatus(task, undefined, now) === "overdue";
-  const progressLocked = scheduleLocked || deadlineLocked;
+  const displayOverdue = Boolean(task) && resolveTaskDisplayStatus(task, undefined, now) === "overdue";
+  const overdueViewOnly = Boolean(task) && isEmployeeOverdueViewOnly(task, actor, now);
+  const atFullProgress = Number(progress) >= 100;
+  const taskStatus = String(task?.status || "").toLowerCase();
+  const progressLocked =
+    overdueViewOnly
+    || taskStatus === "pending_review"
+    || taskStatus === "completed"
+    || (Number(progress) < 100
+      && ((scheduleGate.scheduled && !scheduleGate.canUpdateProgress)
+        || (!scheduleGate.scheduled && displayOverdue)));
+  const scheduleLocked = Boolean(task) && scheduleGate.scheduled && !scheduleGate.canUpdateProgress && Number(progress) < 100;
   const displayStatus = task
     ? resolveTaskDisplayStatus(scheduleLocked ? task : { ...task, progress }, undefined, now)
     : "";
@@ -205,10 +222,17 @@ export default function MyTaskQuickEditModal({
                 <Lock className="size-4 shrink-0 text-zinc-500" />
                 <span>{scheduleGate.reason}</span>
               </div>
-            ) : resolveTaskDisplayStatus(task, undefined, now) === "overdue" ? (
-              <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs font-semibold text-red-800">
+            ) : overdueViewOnly ? (
+              <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs font-semibold text-red-900">
                 <Lock className="size-4 shrink-0 text-red-600" />
-                <span>Task is overdue and deadline has ended. Progress updates are locked until extra time is added by your manager.</span>
+                <span>
+                  This task is overdue. You can view details only. Contact a manager or authorized assigner to reschedule or reopen it.
+                </span>
+              </div>
+            ) : displayOverdue ? (
+              <div className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs font-semibold text-amber-900">
+                <Clock className="size-4 shrink-0 text-amber-700" />
+                <span>Past expected end. A manager can adjust the schedule or complete this task.</span>
               </div>
             ) : Number(task.extraTimeMinutes) > 0 ? (
               <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs font-semibold text-emerald-800">
