@@ -213,6 +213,9 @@ type ActionResponse<T = null> = {
     details?: string;
     loginPath?: string;
   };
+  meta?: {
+    count?: number;
+  };
   canEditOpeningBalance?: boolean;
   statusCode?: number;
 };
