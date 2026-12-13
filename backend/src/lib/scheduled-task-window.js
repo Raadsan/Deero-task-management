@@ -78,6 +78,23 @@ export function isHistoricalScheduledDate(dateStr, now = new Date()) {
   return date < zonedNowParts(now).date;
 }
 
+/** Last calendar day that must complete before the task becomes overdue (expected end day if set). */
+export function resolveScheduleOverdueCalendarDay(features, fallbackDate = "") {
+  const source = objectFeatures(features) || {};
+  const day = String(
+    source.expectedEndDate || source.endDate || source.scheduledDate || fallbackDate || "",
+  ).slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : "";
+}
+
+/** True when app-timezone "today" is after the given scheduled calendar day (overdue from the next day). */
+export function isPastScheduledCalendarDay(scheduledDateIso, now = new Date(), timeZone = APP_TIMEZONE) {
+  const day = String(scheduledDateIso || "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+  const today = zonedNowParts(now, timeZone).date;
+  return today > day;
+}
+
 /** Initial status only — scheduled work period already ended when the project task is first saved. */
 export function shouldAutoCompleteNewProjectTask(task, now = new Date()) {
   const date = String(task?.scheduledDate || "").slice(0, 10);
@@ -333,7 +350,8 @@ function evaluateDurationProjectTask(task, features, date, now = new Date()) {
     };
   }
 
-  if (endAt && moment >= endAt) {
+  const overdueDay = resolveScheduleOverdueCalendarDay(features, date);
+  if (overdueDay && isPastScheduledCalendarDay(overdueDay, moment)) {
     if (progress >= 100) {
       return {
         ...base,
@@ -562,7 +580,8 @@ function evaluateManualStartSlotTask(task, features, slot, now = new Date()) {
     };
   }
 
-  if (endAt && moment >= endAt) {
+  const overdueDay = resolveScheduleOverdueCalendarDay(features, slot.endDate || slot.date);
+  if (overdueDay && isPastScheduledCalendarDay(overdueDay, moment)) {
     if (progress >= 100) {
       return {
         ...base,
@@ -905,13 +924,16 @@ export function evaluateScheduledTask(task, now = new Date()) {
         ? "Click Start when you begin working on this task."
         : "Progress updates are locked until the scheduled start time.";
     }
-  } else if (moment >= endAt) {
-    status = "overdue";
-    canUpdateProgress = false;
-    canStartTask = false;
-    reason = progress >= 100
-      ? OVERDUE_SUBMIT_HINT
-      : "This task is overdue. Only a manager or authorized assigner can update it.";
+  } else {
+    const overdueDay = resolveScheduleOverdueCalendarDay(features, date);
+    if (overdueDay && isPastScheduledCalendarDay(overdueDay, moment)) {
+      status = "overdue";
+      canUpdateProgress = false;
+      canStartTask = false;
+      reason = progress >= 100
+        ? OVERDUE_SUBMIT_HINT
+        : "This task is overdue. Only a manager or authorized assigner can update it.";
+    }
   }
 
   return {
