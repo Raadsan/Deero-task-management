@@ -1625,6 +1625,12 @@ export const rejectTask = async (req, res) => {
     if (settled.error) return res.status(400).json({ success: false, error: settled.error });
 
     const grantMinutes = Math.max(0, Number(req.body?.extraTimeMinutes ?? req.body?.additionalMinutes ?? 0) || 0);
+    if (grantMinutes < 1) {
+      return res.status(400).json({
+        success: false,
+        error: "Extra revision time (minutes) is required when rejecting. Example: 30 for 30 minutes.",
+      });
+    }
     const nextExtra = Math.max(0, Number(task.extraTimeMinutes || 0)) + grantMinutes;
 
     const now = new Date();
@@ -1635,9 +1641,10 @@ export const rejectTask = async (req, res) => {
       reviewDecision: "rejected",
     });
 
-    if (grantMinutes > 0) {
+    {
       const schedule = { ...(objectFeatures(nextFeatures) || {}) };
       const history = Array.isArray(schedule.scheduleAdjustments) ? schedule.scheduleAdjustments : [];
+      const graceUntil = new Date(now.getTime() + grantMinutes * 60_000).toISOString();
       nextFeatures = {
         ...schedule,
         scheduleAdjustments: [
@@ -1646,6 +1653,8 @@ export const rejectTask = async (req, res) => {
             type: "extra_time_granted",
             minutes: grantMinutes,
             grantedAt: now.toISOString(),
+            graceUntil,
+            reason: comments,
             grantedById: actor.id,
             grantedByName: actor.name,
             originalDeadline: task.deadline,
@@ -1668,9 +1677,7 @@ export const rejectTask = async (req, res) => {
       features: nextFeatures,
     };
     const evaluation = evaluateScheduledTask(draftForEval, now);
-    const rejectedStatus = evaluation.scheduled && evaluation.status === "overdue"
-      ? "overdue"
-      : "in_progress";
+    const rejectedStatus = "in_progress";
   const rejectedProjectStatus = rejectedStatus === "overdue" ? "OVERDUE" : "IN_PROGRESS";
     let mergedFeatures = applyScheduledFeatures(nextFeatures, {
       ...evaluation,

@@ -53,18 +53,22 @@ export default function TaskReviewActions({ task, actor: actorProp, onDone }: Pr
       toast.error("Revision comments are required");
       return;
     }
+    const grant = Math.max(0, Number(extraMinutes) || 0);
+    if (grant < 1) {
+      toast.error("Enter extra revision time in minutes (e.g. 30)");
+      return;
+    }
     setBusy("reject");
     try {
-      const grant = Math.max(0, Number(extraMinutes) || 0);
       const result = await rejectTask(String(task.id), {
         comments: comments.trim(),
-        extraTimeMinutes: grant > 0 ? grant : undefined,
+        extraTimeMinutes: grant,
       });
       if (!result.success) {
         toast.error(result.errors?.message || "Could not reject submission");
         return;
       }
-      toast.success(grant > 0 ? "Submission rejected; extra time granted" : "Submission rejected; task returned to in progress");
+      toast.success("Submission rejected; revision time started");
       setComments("");
       setExtraMinutes("");
       await onDone?.();
@@ -84,14 +88,19 @@ export default function TaskReviewActions({ task, actor: actorProp, onDone }: Pr
         className="w-full resize-none rounded-lg border border-sky-200 bg-white p-2 text-xs"
       />
       <label className="flex flex-col gap-1 text-xs text-sky-900">
-        Optional extra time (minutes)
+        Extra revision time (minutes) — required on reject
         <input
           type="number"
-          min={0}
+          min={1}
+          required
+          placeholder="e.g. 30 or 120"
           value={extraMinutes}
           onChange={(e) => setExtraMinutes(e.target.value)}
           className="h-9 rounded-lg border border-sky-200 bg-white px-2"
         />
+        <span className="text-[11px] text-sky-800/80">
+          Assignee is in progress until this time ends. Overdue only if they do not submit again before it ends. Planned schedule date is unchanged.
+        </span>
       </label>
       <div className="flex flex-wrap gap-2">
         <button

@@ -88,11 +88,64 @@ export function resolveScheduleOverdueCalendarDay(features, fallbackDate = "") {
 }
 
 /** True when app-timezone "today" is after the given scheduled calendar day (overdue from the next day). */
-export function isPastScheduledCalendarDay(scheduledDateIso, now = new Date(), timeZone = APP_TIMEZONE) {
+export function isPastScheduledCalendarDay(
+  scheduledDateIso,
+  now = new Date(),
+  timeZone = APP_TIMEZONE,
+  extraTimeMinutes = 0,
+) {
   const day = String(scheduledDateIso || "").slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+  const extraMs = Math.max(0, Number(extraTimeMinutes || 0)) * 60_000;
+  if (extraMs > 0) {
+    const [year, month, dom] = day.split("-").map(Number);
+    const nextDay = new Date(Date.UTC(year, month - 1, dom + 1)).toISOString().slice(0, 10);
+    const dayAfterStart = zonedInstant(nextDay, "00:00", timeZone);
+    const moment = now instanceof Date ? now : new Date(now);
+    if (dayAfterStart) {
+      return moment.getTime() >= dayAfterStart.getTime() + extraMs;
+    }
+  }
   const today = zonedNowParts(now, timeZone).date;
   return today > day;
+}
+
+/** Latest revision grace end (ms) from reject + extra_time_granted entries with graceUntil. */
+export function getLatestRevisionGraceEndMs(features) {
+  const source = objectFeatures(features) || {};
+  const history = Array.isArray(source.scheduleAdjustments) ? source.scheduleAdjustments : [];
+  let latestGrantedAt = 0;
+  let latestGraceEnd = 0;
+  for (const row of history) {
+    if (String(row?.type || "") !== "extra_time_granted") continue;
+    const until = row.graceUntil ? new Date(row.graceUntil).getTime() : NaN;
+    const grantedAt = row.grantedAt ? new Date(row.grantedAt).getTime() : 0;
+    if (Number.isNaN(until)) continue;
+    if (grantedAt >= latestGrantedAt) {
+      latestGrantedAt = grantedAt;
+      latestGraceEnd = until;
+    }
+  }
+  return latestGraceEnd || null;
+}
+
+/** Active revision window after reject + granted extra time (employee may work / submit). */
+export function isWithinRevisionGrace(features, now = new Date()) {
+  const graceEnd = getLatestRevisionGraceEndMs(features);
+  if (!graceEnd) return false;
+  const momentMs = (now instanceof Date ? now : new Date(now)).getTime();
+  return momentMs < graceEnd;
+}
+
+export function isScheduledTaskOverdue(task, features, overdueDay, now = new Date(), timeZone = APP_TIMEZONE) {
+  if (!overdueDay) return false;
+  const momentMs = (now instanceof Date ? now : new Date(now)).getTime();
+  const graceEnd = getLatestRevisionGraceEndMs(features);
+  if (graceEnd) {
+    return momentMs >= graceEnd;
+  }
+  const extra = Math.max(0, Number(task?.extraTimeMinutes || 0));
+  return isPastScheduledCalendarDay(overdueDay, now, timeZone, extra);
 }
 
 /** Initial status only — scheduled work period already ended when the project task is first saved. */
@@ -351,7 +404,7 @@ function evaluateDurationProjectTask(task, features, date, now = new Date()) {
   }
 
   const overdueDay = resolveScheduleOverdueCalendarDay(features, date);
-  if (overdueDay && isPastScheduledCalendarDay(overdueDay, moment)) {
+  if (overdueDay && isScheduledTaskOverdue(task, features, overdueDay, moment)) {
     if (progress >= 100) {
       return {
         ...base,
@@ -372,6 +425,8 @@ function evaluateDurationProjectTask(task, features, date, now = new Date()) {
     };
   }
 
+  const revisionGrace = isWithinRevisionGrace(features, moment);
+
   if (!actualStart) {
     const legacyStarted = dbStatus === "in_progress";
     return {
@@ -379,7 +434,11 @@ function evaluateDurationProjectTask(task, features, date, now = new Date()) {
       status: legacyStarted ? "in_progress" : "pending",
       canUpdateProgress: legacyStarted,
       canStartTask: !legacyStarted,
-      reason: legacyStarted ? "" : "Click Start when you begin working on this task.",
+      reason: legacyStarted
+        ? revisionGrace
+          ? "Revision time is active. Apply fixes, then submit for review before this window ends."
+          : ""
+        : "Click Start when you begin working on this task.",
       projectStatus: legacyStarted ? "IN_PROGRESS" : "PENDING",
     };
   }
@@ -389,7 +448,9 @@ function evaluateDurationProjectTask(task, features, date, now = new Date()) {
     status: "in_progress",
     canUpdateProgress: true,
     canStartTask: false,
-    reason: "",
+    reason: revisionGrace
+      ? "Revision time is active. Apply fixes, then submit for review before this window ends."
+      : "",
     projectStatus: "IN_PROGRESS",
   };
 }
@@ -581,7 +642,7 @@ function evaluateManualStartSlotTask(task, features, slot, now = new Date()) {
   }
 
   const overdueDay = resolveScheduleOverdueCalendarDay(features, slot.endDate || slot.date);
-  if (overdueDay && isPastScheduledCalendarDay(overdueDay, moment)) {
+  if (overdueDay && isScheduledTaskOverdue(task, features, overdueDay, moment)) {
     if (progress >= 100) {
       return {
         ...base,
@@ -602,6 +663,8 @@ function evaluateManualStartSlotTask(task, features, slot, now = new Date()) {
     };
   }
 
+  const revisionGrace = isWithinRevisionGrace(features, moment);
+
   if (!actualStart) {
     const legacyStarted = dbStatus === "in_progress";
     return {
@@ -609,7 +672,11 @@ function evaluateManualStartSlotTask(task, features, slot, now = new Date()) {
       status: legacyStarted ? "in_progress" : "pending",
       canUpdateProgress: legacyStarted,
       canStartTask: !legacyStarted,
-      reason: legacyStarted ? "" : "Click Start when you begin working on this task.",
+      reason: legacyStarted
+        ? revisionGrace
+          ? "Revision time is active. Apply fixes, then submit for review before this window ends."
+          : ""
+        : "Click Start when you begin working on this task.",
       projectStatus: legacyStarted ? "IN_PROGRESS" : "PENDING",
     };
   }
@@ -619,7 +686,9 @@ function evaluateManualStartSlotTask(task, features, slot, now = new Date()) {
     status: "in_progress",
     canUpdateProgress: true,
     canStartTask: false,
-    reason: "",
+    reason: revisionGrace
+      ? "Revision time is active. Apply fixes, then submit for review before this window ends."
+      : "",
     projectStatus: "IN_PROGRESS",
   };
 }
@@ -926,13 +995,17 @@ export function evaluateScheduledTask(task, now = new Date()) {
     }
   } else {
     const overdueDay = resolveScheduleOverdueCalendarDay(features, date);
-    if (overdueDay && isPastScheduledCalendarDay(overdueDay, moment)) {
+    if (overdueDay && isScheduledTaskOverdue(task, features, overdueDay, moment)) {
       status = "overdue";
       canUpdateProgress = false;
       canStartTask = false;
       reason = progress >= 100
         ? OVERDUE_SUBMIT_HINT
         : "This task is overdue. Only a manager or authorized assigner can update it.";
+    } else if (isWithinRevisionGrace(features, moment)) {
+      status = "in_progress";
+      canUpdateProgress = true;
+      reason = "Revision time is active. Apply fixes, then submit for review before this window ends.";
     }
   }
 
