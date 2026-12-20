@@ -250,6 +250,46 @@ function editedProjectTaskScheduleState(task, current, nextFields, mergedFeature
   };
 }
 
+function slotFromTaskClientKey(clientKey) {
+  const key = String(clientKey || "");
+  const cycleSlot = /-cyc\d+-(\d+)$/.exec(key);
+  if (cycleSlot) return Number(cycleSlot[1]);
+  const tail = /-(\d+)$/.exec(key);
+  return tail ? Number(tail[1]) : Number.MAX_SAFE_INTEGER;
+}
+
+/** Posters / video rows: 01… per sub-service and billing cycle (not 09… after month 2). */
+function renumberProjectTasksForSave(tasks) {
+  if (!Array.isArray(tasks) || !tasks.length) return tasks;
+  const groups = new Map();
+  for (const task of tasks) {
+    if (task?.isExtra) continue;
+    const cycle = Number.isFinite(Number(task.billingCycleIndex)) ? Number(task.billingCycleIndex) : 0;
+    const subKey = String(task.subServiceKey || task.subServiceName || "item");
+    const groupKey = `${subKey}::${cycle}`;
+    if (!groups.has(groupKey)) groups.set(groupKey, []);
+    groups.get(groupKey).push(task);
+  }
+  for (const group of groups.values()) {
+    group.sort(
+      (left, right) =>
+        slotFromTaskClientKey(left.clientKey) - slotFromTaskClientKey(right.clientKey)
+        || String(left.scheduledDate || "").localeCompare(String(right.scheduledDate || ""))
+        || String(left.clientKey || "").localeCompare(String(right.clientKey || "")),
+    );
+    group.forEach((task, index) => {
+      const label =
+        String(task.subServiceName || task.name || "Item")
+          .trim()
+          .replace(/\s+\d+$/i, "") || "Item";
+      const name = `${label} ${String(index + 1).padStart(2, "0")}`;
+      task.name = name;
+      task.description = name;
+    });
+  }
+  return tasks;
+}
+
 function buildGeneratedTasks(body) {
   if (Array.isArray(body.tasks) && body.tasks.length) return body.tasks;
   const schedule = body.schedule ?? {};
@@ -374,7 +414,11 @@ export const registerProject = async (req, res) => {
     const lifecycle = LIFECYCLE.has(data.lifecycleStatus) ? data.lifecycleStatus : "ACTIVE";
     const isDraft = Boolean(data.isDraft) || lifecycle === "DRAFT";
     const incomingTasks = Array.isArray(data.tasks) ? data.tasks : [];
-    const tasks = incomingTasks.length ? incomingTasks : isDraft ? [] : buildGeneratedTasks(data);
+    const tasks = incomingTasks.length
+      ? renumberProjectTasksForSave(incomingTasks.map((task) => ({ ...task })))
+      : isDraft
+        ? []
+        : buildGeneratedTasks(data);
     const existingTaskRows = data.id
       ? await prisma.task.findMany({ where: { projectId: String(data.id) }, select: { id: true, features: true } })
       : [];
@@ -1031,10 +1075,12 @@ export const startNextCycle = async (req, res) => {
           const assigneeId = sub.assigneeId || scope.user?.id;
           if (!assigneeId) continue;
           const taskId = await generateCustomId({ entityTybe: "tasks" });
+          const taskLabel = `${sub.name} ${String(i).padStart(2, "0")}`;
           await prisma.task.create({
             data: {
               id: taskId,
-              description: `${sub.name} ${String(i).padStart(2, "0")}`,
+              description: taskLabel,
+              serviceInformation: [link.service?.serviceName, taskLabel].filter(Boolean).join(" - "),
               status: "pending",
               priority: "medium",
               department: "Projects",

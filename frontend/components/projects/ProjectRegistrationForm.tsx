@@ -533,7 +533,17 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
               draftTaskSchedules,
             )
           : nextTasks;
-      setTasks(withDraftSchedules);
+      const draftServicesFromProject = Object.keys(nextSubs).map((serviceId) => {
+        const service = (project.serviceLinks ?? []).find((link) => link.service?.id === serviceId);
+        return {
+          serviceId,
+          serviceName: service?.service?.serviceName || "Service",
+          subServices: nextSubs[serviceId] ?? [],
+        };
+      });
+      setTasks(
+        syncDraftTasks(draftServicesFromProject, withDraftSchedules),
+      );
       setHydrated(true);
       setLoadingProject(false);
     });

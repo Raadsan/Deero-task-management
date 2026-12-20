@@ -761,6 +761,79 @@ function itemNumber(task: DraftTask) {
   return "01";
 }
 
+function cycleIndexesInContractPool(pool: DraftTask[]) {
+  const indexes = new Set<number>();
+  for (const task of pool) {
+    if (!task.isExtra) indexes.add(taskBillingCycleIndex(task));
+  }
+  if (!indexes.size) indexes.add(0);
+  return [...indexes].sort((left, right) => left - right);
+}
+
+function makeSubCycleClientKey(subKey: string, cycleIndex: number, slot: number) {
+  return cycleIndex > 0 ? `${subKey}-cyc${cycleIndex}-${slot}` : `${subKey}-${slot}`;
+}
+
+function countSubCycleContractTasks(next: DraftTask[], subKey: string, cycleIndex: number) {
+  return next.filter(
+    (task) =>
+      task.subServiceKey === subKey
+      && !task.isExtra
+      && taskBillingCycleIndex(task) === cycleIndex,
+  ).length;
+}
+
+function syncSubContractTasksForCycle(
+  service: DraftService,
+  sub: DraftSubService,
+  label: string,
+  qty: number,
+  cycleIndex: number,
+  cyclePool: DraftTask[],
+  claimed: Set<string>,
+  next: DraftTask[],
+) {
+  const kept =
+    qty >= cyclePool.length
+      ? cyclePool
+      : [
+          ...cyclePool.filter((task) => task.scheduledDate),
+          ...cyclePool.filter((task) => !task.scheduledDate),
+        ].slice(0, qty);
+
+  kept.forEach((task) => claimed.add(task.clientKey));
+  next.push(...kept.map((task) => reuseTask(service, sub, task, label)));
+
+  const usedSlots = new Set(kept.map((task) => slotIndex(task.clientKey)));
+  let slot = 1;
+  while (countSubCycleContractTasks(next, sub.clientKey, cycleIndex) < qty) {
+    while (usedSlots.has(slot)) slot += 1;
+    usedSlots.add(slot);
+    next.push({
+      clientKey: makeSubCycleClientKey(sub.clientKey, cycleIndex, slot),
+      name: `${label} ${String(slot).padStart(2, "0")}`,
+      description: sub.description || label,
+      serviceId: service.serviceId,
+      serviceName: service.serviceName,
+      subServiceName: label,
+      subServiceKey: sub.clientKey,
+      assigneeId: sub.assigneeId || "",
+      scheduledDate: "",
+      startTime: "",
+      endTime: "",
+      notes: "",
+      priority: "medium",
+      status: "PENDING",
+      billingCycleIndex: cycleIndex,
+      ...defaultSubScheduleFields(),
+      scheduleMode: sub.scheduleMode || "specific",
+      durationMode: sub.durationMode || "time_slot",
+      estimatedDurationMinutes: sub.estimatedDurationMinutes ?? DEFAULT_DURATION_MINUTES,
+    });
+    slot += 1;
+  }
+}
+
 function reuseTask(service: DraftService, sub: DraftSubService, prev: DraftTask, label: string): DraftTask {
   const scheduled = Boolean(prev.scheduledDate);
   const named = `${prev.isExtra ? "Extra " : ""}${label} ${itemNumber(prev)}`;
@@ -808,42 +881,20 @@ export function syncDraftTasks(services: DraftService[], existing: DraftTask[]):
         continue;
       }
 
-      const kept = qty >= contractPool.length
-        ? contractPool
-        : [
-            ...contractPool.filter((task) => task.scheduledDate),
-            ...contractPool.filter((task) => !task.scheduledDate),
-          ].slice(0, qty);
-
-      kept.forEach((task) => claimed.add(task.clientKey));
-      next.push(...kept.map((task) => reuseTask(service, sub, task, label)));
-
-      const usedSlots = new Set(kept.map((task) => slotIndex(task.clientKey)));
-      let slot = 1;
-      while (next.filter((task) => task.subServiceKey === sub.clientKey).length < qty) {
-        while (usedSlots.has(slot)) slot += 1;
-        usedSlots.add(slot);
-        next.push({
-          clientKey: `${sub.clientKey}-${slot}`,
-          name: `${label} ${String(slot).padStart(2, "0")}`,
-          description: sub.description || label,
-          serviceId: service.serviceId,
-          serviceName: service.serviceName,
-          subServiceName: label,
-          subServiceKey: sub.clientKey,
-          assigneeId: sub.assigneeId || "",
-          scheduledDate: "",
-          startTime: "",
-          endTime: "",
-          notes: "",
-          priority: "medium",
-          status: "PENDING",
-          ...defaultSubScheduleFields(),
-          scheduleMode: sub.scheduleMode || "specific",
-          durationMode: sub.durationMode || "time_slot",
-          estimatedDurationMinutes: sub.estimatedDurationMinutes ?? DEFAULT_DURATION_MINUTES,
-        });
-        slot += 1;
+      for (const cycleIndex of cycleIndexesInContractPool(contractPool)) {
+        const cyclePool = contractPool.filter(
+          (task) => taskBillingCycleIndex(task) === cycleIndex,
+        );
+        syncSubContractTasksForCycle(
+          service,
+          sub,
+          label,
+          qty,
+          cycleIndex,
+          cyclePool,
+          claimed,
+          next,
+        );
       }
       next.push(...extras);
     }

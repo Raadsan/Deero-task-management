@@ -34,6 +34,7 @@ import {
   subServiceSchedulingStatus,
   syncDraftTasks,
   taskNeedsTimeSlot,
+  tasksMatch,
   validateSubWeekdayTimes,
 } from "@/lib/project-schedule";
 import {
@@ -222,6 +223,17 @@ export default function ProjectSchedulePlanner({
     }
     setCycleBooted(true);
   }, [contractCycles, tasks, todayParts.date, cycleBooted]);
+
+  useEffect(() => {
+    if (!monthly || !contractCycles.length) return;
+    const synced = ensureCycleDraftTasks(services, tasks, cycleIndex);
+    if (!tasksMatch(synced, tasks)) {
+      onTasksChange(synced);
+    }
+    // Only re-run when the user changes contract month/cycle tab.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- tasks/services read from render at cycle change
+  }, [cycleIndex, monthly, contractCycles.length]);
+
   const [view, setView] = useState<"calendar" | "list">("calendar");
   const [serviceFilter, setServiceFilter] = useState("");
   const [employeeFilter, setEmployeeFilter] = useState("");
