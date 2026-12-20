@@ -1214,7 +1214,16 @@ export default function ProjectRegistrationForm({ onClose, projectId }: Props) {
 
         {tab === 3 && (
           <div className="space-y-3">
-            <p className="text-sm text-zinc-500">These are the same work items from the schedule. Dates, times, and employees stay in place.</p>
+            <p className="text-sm text-zinc-500">
+              These are the same work items from the schedule. Dates, times, and employees stay in place.
+              {monthly ? (
+                <>
+                  {" "}
+                  Quantity is per billing month (e.g. 8 posters each month), not doubled in one month — an extra unscheduled
+                  earlier month is removed when you plan a later month.
+                </>
+              ) : null}
+            </p>
             {namedTasks.length === 0 ? (
               <p className="text-sm text-zinc-500">Add sub services with a quantity greater than zero. Each unit becomes one task.</p>
             ) : (

@@ -488,18 +488,90 @@ export function filterTasksForBillingCycle(tasks: DraftTask[], cycleIndex: numbe
   return tasks.filter((task) => taskBillingCycleIndex(task) === cycleIndex);
 }
 
+/** Drop extra unscheduled copies from earlier months when a later cycle already has a full set. */
+export function pruneRedundantUnscheduledPriorCycles(
+  services: DraftService[],
+  tasks: DraftTask[],
+): DraftTask[] {
+  const removeKeys = new Set<string>();
+  for (const service of services) {
+    for (const sub of service.subServices) {
+      const qty = Math.max(Number(sub.quantity) || 0, 0);
+      if (qty < 1) continue;
+      const contract = tasks.filter((task) => task.subServiceKey === sub.clientKey && !task.isExtra);
+      if (contract.length <= qty) continue;
+
+      const byCycle = new Map<number, DraftTask[]>();
+      for (const task of contract) {
+        const cycle = taskBillingCycleIndex(task);
+        if (!byCycle.has(cycle)) byCycle.set(cycle, []);
+        byCycle.get(cycle)!.push(task);
+      }
+      const cycles = [...byCycle.keys()].sort((left, right) => left - right);
+      const maxCycle = cycles[cycles.length - 1] ?? 0;
+      const maxGroup = byCycle.get(maxCycle) ?? [];
+      if (maxGroup.length < qty || maxCycle < 1) continue;
+
+      for (const cycle of cycles) {
+        if (cycle >= maxCycle) continue;
+        const group = byCycle.get(cycle) ?? [];
+        if (group.length !== qty) continue;
+        if (!group.every((task) => !normalizeScheduledDateIso(task.scheduledDate))) continue;
+        group.forEach((task) => removeKeys.add(task.clientKey));
+      }
+    }
+  }
+  if (!removeKeys.size) return tasks;
+  return tasks.filter((task) => !removeKeys.has(task.clientKey));
+}
+
+function relocateUnscheduledPriorCycleTasks(
+  tasks: DraftTask[],
+  subKey: string,
+  qty: number,
+  targetCycleIndex: number,
+): { tasks: DraftTask[]; relocated: number } {
+  if (targetCycleIndex < 1) return { tasks, relocated: 0 };
+  const inTarget = tasks.filter(
+    (task) =>
+      task.subServiceKey === subKey && !task.isExtra && taskBillingCycleIndex(task) === targetCycleIndex,
+  );
+  if (inTarget.length > 0) return { tasks, relocated: 0 };
+
+  const prior = tasks
+    .filter((task) => task.subServiceKey === subKey && !task.isExtra && taskBillingCycleIndex(task) === 0)
+    .sort((left, right) => slotIndex(left.clientKey) - slotIndex(right.clientKey) || left.clientKey.localeCompare(right.clientKey));
+  if (prior.length !== qty || !prior.every((task) => !normalizeScheduledDateIso(task.scheduledDate))) {
+    return { tasks, relocated: 0 };
+  }
+
+  const slotByKey = new Map(prior.map((task, index) => [task.clientKey, index + 1]));
+  const next = tasks.map((task) => {
+    const slot = slotByKey.get(task.clientKey);
+    if (slot === undefined) return task;
+    return {
+      ...task,
+      billingCycleIndex: targetCycleIndex,
+      clientKey: makeSubCycleClientKey(subKey, targetCycleIndex, slot),
+    };
+  });
+  return { tasks: next, relocated: prior.length };
+}
+
 export function ensureCycleDraftTasks(
   services: DraftService[],
   tasks: DraftTask[],
   cycleIndex: number,
 ): DraftTask[] {
-  let next = syncDraftTasks(services, tasks);
-  if (cycleIndex < 1) return next;
+  let next = pruneRedundantUnscheduledPriorCycles(services, syncDraftTasks(services, tasks));
 
   for (const service of services) {
     for (const sub of service.subServices) {
       const qty = Math.max(Number(sub.quantity) || 0, 0);
       if (qty < 1) continue;
+      const relocated = relocateUnscheduledPriorCycleTasks(next, sub.clientKey, qty, cycleIndex);
+      next = relocated.tasks;
+
       const inCycle = next.filter(
         (task) =>
           task.subServiceKey === sub.clientKey && !task.isExtra && taskBillingCycleIndex(task) === cycleIndex,
@@ -534,6 +606,7 @@ export function ensureCycleDraftTasks(
       }
     }
   }
+  next = pruneRedundantUnscheduledPriorCycles(services, next);
   return renumberContractTaskNames(services, next);
 }
 
@@ -900,7 +973,7 @@ export function syncDraftTasks(services: DraftService[], existing: DraftTask[]):
     }
   }
 
-  return renumberContractTaskNames(services, next);
+  return pruneRedundantUnscheduledPriorCycles(services, renumberContractTaskNames(services, next));
 }
 
 export function tasksMatch(left: DraftTask[], right: DraftTask[]) {
