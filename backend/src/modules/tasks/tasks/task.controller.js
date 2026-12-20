@@ -52,6 +52,8 @@ import {
   pastScheduleError,
   PROJECT_REGISTRATION_SCHEDULE_OPTIONS,
   putTaskOnHold,
+  putScheduleExcuse,
+  scheduleExcuseEntries,
   resumeTaskHold,
   scheduleChanged,
   scheduleSignature,
@@ -1265,10 +1267,14 @@ async function applyHoldChange(scope, taskId, change, actor) {
         now,
       );
       const features = applyScheduledFeatures(outcome.features, evaluation, now);
-      let status = holding ? "on_hold" : "in_progress";
+      const excuseAdded =
+        scheduleExcuseEntries(nextFeat).length
+        > scheduleExcuseEntries(task.features).length;
+      let status = holding ? "on_hold" : excuseAdded ? task.status : "in_progress";
       if (!holding) {
+        const evalStatus = excuseAdded ? task.status : "in_progress";
         const life = evaluateTaskLifecycle(
-          { ...task, status: "in_progress", features, progress: task.progress },
+          { ...task, status: evalStatus, features, progress: task.progress },
           now,
         );
         if (life.persistStatus && life.persistStatus !== "on_hold") {
@@ -1278,7 +1284,11 @@ async function applyHoldChange(scope, taskId, change, actor) {
       const nextFeatures = recordStatusTransition(features, task, {
         toStatus: status,
         user: { id: actor?.userId, name: actor?.userName },
-        reason: holding ? "Task placed on hold" : "Task resumed from hold",
+        reason: holding
+          ? "Task placed on hold"
+          : excuseAdded
+            ? "Schedule excuse recorded"
+            : "Task resumed from hold",
       });
       return tx.task.update({
         where: { id: task.id },
@@ -1442,6 +1452,42 @@ export const resumeTask = async (req, res) => {
     taskId: task.id,
     now: new Date(),
   }), actor);
+  return res.status(result.status).json(result.body);
+};
+
+export const excuseTask = async (req, res) => {
+  const scope = getScope(req);
+  const actor = holdActor(scope, req);
+  if (!actor.userId) {
+    return res.status(401).json({ success: false, error: "Unauthorized" });
+  }
+  const accessible = await findAccessibleTask(scope, req.params.id, { user: true });
+  if (!accessible) {
+    return res.status(404).json({ success: false, error: "Task not found" });
+  }
+  const role = scope.user?.role ?? req.session?.user?.role;
+  if (!canPutTaskOnHold({ id: actor.userId, role }, accessible)) {
+    return res.status(403).json({
+      success: false,
+      error: "Only a manager or the assigned employee can excuse this task.",
+    });
+  }
+  const result = await applyHoldChange(
+    scope,
+    req.params.id,
+    (task) => putScheduleExcuse(task.features, {
+      reason: req.body?.reason,
+      userId: actor.userId,
+      userName: actor.userName,
+      manager: isScheduleManager(role),
+      taskStatus: task.status,
+      progress: task.progress,
+      taskStartDate: task.startDate,
+      taskDeadline: task.deadline,
+      now: new Date(),
+    }),
+    actor,
+  );
   return res.status(result.status).json(result.body);
 };
 

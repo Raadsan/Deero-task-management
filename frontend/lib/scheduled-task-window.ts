@@ -11,7 +11,7 @@ export const APP_TIMEZONE = process.env.NEXT_PUBLIC_APP_TIMEZONE || "Africa/Moga
 
 export type ScheduledEvaluation = {
   scheduled: boolean;
-  status: "pending" | "in_progress" | "pending_review" | "completed" | "overdue" | "on_hold" | null;
+  status: "pending" | "in_progress" | "pending_review" | "completed" | "overdue" | "on_hold" | "excused" | null;
   canUpdateProgress: boolean;
   /** Estimated-duration project tasks: employee must click Start before progress updates. */
   canStartTask?: boolean;
@@ -242,6 +242,65 @@ export function isWithinRevisionGrace(features: unknown, now: number | Date = Da
   return momentMs < graceEnd;
 }
 
+export function scheduleExcuseEntries(features: unknown) {
+  const source = objectFeatures(features) || {};
+  return Array.isArray(source.scheduleExcuses) ? (source.scheduleExcuses as Record<string, unknown>[]) : [];
+}
+
+export function excuseForScheduledDate(features: unknown, scheduledDate: string) {
+  const date = String(scheduledDate || "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+  return scheduleExcuseEntries(features).find(
+    (entry) => String(entry.date || "").slice(0, 10) === date,
+  ) || null;
+}
+
+export function isScheduledDayExcused(features: unknown, scheduledDate: string) {
+  return Boolean(excuseForScheduledDate(features, scheduledDate));
+}
+
+export function excuseSnapshot(features: unknown, scheduledDate?: string) {
+  const source = objectFeatures(features) || {};
+  const date = String(scheduledDate || source.scheduledDate || "").slice(0, 10);
+  const entry = excuseForScheduledDate(features, date);
+  if (!entry) {
+    return { active: false, reason: "", excusedAt: null as string | null, excusedByName: "", date: "" };
+  }
+  return {
+    active: true,
+    reason: String(entry.reason || ""),
+    excusedAt: entry.excusedAt ? String(entry.excusedAt) : null,
+    excusedByName: String(entry.userName || ""),
+    date: String(entry.date || date),
+  };
+}
+
+function scheduleExcuseEvaluation(
+  features: Record<string, unknown> | null,
+  scheduledDate: string,
+  base: Partial<ScheduledEvaluation>,
+  dbStatus: string,
+): ScheduledEvaluation | null {
+  const status = String(dbStatus || "").toLowerCase();
+  if (status === "completed" || status === "pending_review") return null;
+  const excuse = excuseForScheduledDate(features, scheduledDate);
+  if (!excuse) return null;
+  const reason = String(excuse.reason || "").trim();
+  return {
+    scheduled: true,
+    status: "excused",
+    canUpdateProgress: false,
+    canStartTask: false,
+    reason: reason ? `Excused: ${reason}` : "Excused for this scheduled day.",
+    startAt: base.startAt ?? null,
+    endAt: base.endAt ?? null,
+    dateLabel: base.dateLabel ?? "",
+    startLabel: base.startLabel ?? "",
+    endLabel: base.endLabel ?? "",
+    onHold: false,
+  };
+}
+
 export function isScheduledTaskOverdue(
   task: { extraTimeMinutes?: number | null },
   features: unknown,
@@ -250,6 +309,8 @@ export function isScheduledTaskOverdue(
   timeZone = APP_TIMEZONE,
 ): boolean {
   if (!overdueDay) return false;
+  const scheduledDate = String(objectFeatures(features)?.scheduledDate || "").slice(0, 10);
+  if (isScheduledDayExcused(features, scheduledDate)) return false;
   const momentMs = typeof now === "number" ? now : now.getTime();
   const graceEnd = getLatestRevisionGraceEndMs(features);
   if (graceEnd) {
@@ -657,6 +718,14 @@ function evaluateManualStartSlotTask(
     };
   }
 
+  const excusedManual = scheduleExcuseEvaluation(
+    features,
+    String(slot.date || "").slice(0, 10),
+    base,
+    dbStatus,
+  );
+  if (excusedManual) return excusedManual;
+
   const overdueDay = resolveScheduleOverdueCalendarDay(features, slot.endDate || slot.date);
   if (overdueDay && isScheduledTaskOverdue(task, features, overdueDay, nowMs)) {
     if (progress >= 100) {
@@ -757,6 +826,9 @@ function evaluateDurationProjectTask(
       reason: "This task is completed. Progress can no longer be changed.",
     };
   }
+
+  const excusedDuration = scheduleExcuseEvaluation(features, date, base, dbStatus);
+  if (excusedDuration) return excusedDuration;
 
   const overdueDay = resolveScheduleOverdueCalendarDay(features, date);
   if (overdueDay && isScheduledTaskOverdue(task, features, overdueDay, nowMs)) {
@@ -947,6 +1019,20 @@ export function evaluateScheduledTask(
       endLabel: clockLabel(endTime),
     };
   }
+
+  const excusedSlot = scheduleExcuseEvaluation(
+    features as Record<string, unknown>,
+    date,
+    {
+      startAt,
+      endAt: effectiveEndAt,
+      dateLabel: dateLabel(date),
+      startLabel: clockLabel(startTime),
+      endLabel: clockLabel(endTime),
+    },
+    dbStatus,
+  );
+  if (excusedSlot) return excusedSlot;
 
   if (!startAt || !effectiveEndAt || effectiveEndAt <= startAt) return empty;
 

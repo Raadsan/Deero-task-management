@@ -45,6 +45,15 @@ export function evaluateTaskLifecycle(task, now = new Date()) {
     };
   }
 
+  if (scheduledEval.scheduled && scheduledEval.status === "excused") {
+    return {
+      displayStatus: "excused",
+      persistStatus: dbStatus === "pending" ? "pending" : "in_progress",
+      onHold: false,
+      scheduled: true,
+    };
+  }
+
   if (scheduledEval.scheduled && scheduledEval.status) {
     return {
       displayStatus: scheduledEval.status,

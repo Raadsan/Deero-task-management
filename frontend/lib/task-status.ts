@@ -4,6 +4,7 @@ export const TASK_STATUS_VALUES = [
   "pending_review",
   "overdue",
   "on_hold",
+  "excused",
   "completed",
 ] as const;
 
@@ -16,5 +17,6 @@ export const TASK_STATUS_FILTER_OPTIONS: Array<{ value: string; label: string }>
   { value: "pending_review", label: "Pending Review" },
   { value: "overdue", label: "Overdue" },
   { value: "on_hold", label: "On Hold" },
+  { value: "excused", label: "Excused" },
   { value: "completed", label: "Completed" },
 ];

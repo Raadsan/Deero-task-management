@@ -129,6 +129,7 @@ export function isTaskPastDeadline(deadline: Date | string, extraTimeMinutes: nu
 export type TaskDisplayStatus =
   | "transferred"
   | "on_hold"
+  | "excused"
   | "completed"
   | "pending_review"
   | "pending"
@@ -165,6 +166,7 @@ export function resolveTaskDisplayStatus(
   if (task.status === "transferred") return "transferred";
   const scheduled = evaluateScheduledTask(task, nowMs);
   if (scheduled.onHold || scheduled.status === "on_hold") return "on_hold";
+  if (scheduled.status === "excused") return "excused";
   const dbStatus = String(task.status || "pending").toLowerCase();
   if (dbStatus === "completed") return "completed";
   if (dbStatus === "pending_review") return "pending_review";

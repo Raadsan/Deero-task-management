@@ -103,6 +103,8 @@ export function getTaskStatusBadgeClass(status: string): string {
     case "on_hold":
     case "on hold":
       return "bg-[#7c3aed] text-white font-bold";
+    case "excused":
+      return "bg-[#0d9488] text-white font-bold";
     case "transferred":
     case "reassigned":
       return "bg-[#6366f1] text-white font-bold";
@@ -119,6 +121,7 @@ export function formatStatusLabel(status: string): string {
   if (lower === "completed" || lower === "complete" || lower === "done") return "Completed";
   if (lower === "overdue") return "Overdue";
   if (lower === "on_hold" || lower === "on hold") return "On Hold";
+  if (lower === "excused") return "Excused";
   if (lower === "pending_review" || lower === "pending review") return "Pending Review";
   return status.charAt(0).toUpperCase() + status.slice(1);
 }

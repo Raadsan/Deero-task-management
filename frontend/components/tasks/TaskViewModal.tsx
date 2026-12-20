@@ -13,6 +13,7 @@ import { getTaskFormBranchOptions } from "@/lib/apis/sharedApi";
 import { editTask } from "@/lib/apis/taskApi";
 import { SWR_CACH_KEYS } from "@/lib/constants";
 import TaskHoldPanel from "@/components/tasks/TaskHoldControls";
+import TaskExcusePanel from "@/components/tasks/TaskExcuseControls";
 import TaskReviewActions from "@/components/tasks/TaskReviewActions";
 import TaskTransferModal from "@/components/tasks/TaskTransferModal";
 import { getBackendSessionClient } from "@/lib/apis/readApi";
@@ -496,6 +497,8 @@ export default function TaskViewModal({ open, onOpenChange, task }: Props) {
           />
 
           <TaskHoldPanel task={currentTask} />
+
+          <TaskExcusePanel task={currentTask} />
 
           {currentTask.progressNotes?.length ? (
             <div className="rounded-lg border border-amber-100 bg-amber-50/40 p-4">

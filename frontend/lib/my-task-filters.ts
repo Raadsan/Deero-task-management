@@ -236,6 +236,11 @@ export function taskScheduleDateSpan(task: Task): { start: string; end: string }
   return { start, end };
 }
 
+/** First scheduled calendar day for excuses / today filters (features date, else start/deadline). */
+export function taskPrimaryScheduledDateIso(task: Task): string {
+  return taskScheduleDateSpan(task)?.start ?? "";
+}
+
 /** True when task schedule overlaps the inclusive filter range (either boundary may be empty). */
 export function matchesMyTaskScheduleDateRange(
   task: Task,
