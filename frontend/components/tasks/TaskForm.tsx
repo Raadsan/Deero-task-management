@@ -47,11 +47,7 @@ import {
   validateStandaloneClientSchedule,
   type StandaloneClientScheduleState,
 } from "@/lib/standalone-client-schedule";
-import {
-  isGeneralStandaloneDeadlineInPast,
-  isScheduleManager,
-  zonedInstant,
-} from "@/lib/scheduled-task-window";
+import { isScheduleManager, zonedInstant } from "@/lib/scheduled-task-window";
 import { DEFAULT_COMPANY_WORKING_DAYS } from "@/lib/company-working-days";
 
 interface Props {
@@ -315,8 +311,8 @@ export default function TaskForm({
     setValue("description", "", { shouldValidate: false });
     setValue("assigneeId", "", { shouldValidate: false });
     setClientScheduleError(null);
-    if (kind === "client") {
-      setClientSchedule(defaultStandaloneClientSchedule());
+    setClientSchedule(defaultStandaloneClientSchedule());
+    if (kind === "general") {
       setTaskFeatures([]);
     }
   }
@@ -338,17 +334,6 @@ export default function TaskForm({
   const watchedStatus = watch("status");
   const watchedProgress = watch("progress");
   const completedAtValue = watch("completedAt");
-  const watchedDeadline = watch("deadline");
-
-  const isDeadlinePast = watchedDeadline
-    ? new Date(watchedDeadline).getTime() < Date.now()
-    : false;
-  const generalHistoricalAutoComplete =
-    isCreate
-    && taskKind === "general"
-    && Boolean(watchedDeadline)
-    && isGeneralStandaloneDeadlineInPast(watchedDeadline, now);
-
   useEffect(() => {
     const fromTask = scheduleStateFromTaskFeatures(currentTask?.features, currentTask?.startDate);
     if (fromTask) setClientSchedule(fromTask);
@@ -554,15 +539,13 @@ export default function TaskForm({
     if (formType === "create") {
       const createData = data as z.infer<typeof CreateTaskSchema>;
       const isGeneral = createData.taskKind === "general";
-      if (!isGeneral) {
-        const scheduleErr = validateStandaloneClientSchedule(clientSchedule);
-        if (scheduleErr) {
-          setClientScheduleError(scheduleErr);
-          toast.error(scheduleErr);
-          return;
-        }
-        setClientScheduleError(null);
+      const scheduleErr = validateStandaloneClientSchedule(clientSchedule);
+      if (scheduleErr) {
+        setClientScheduleError(scheduleErr);
+        toast.error(scheduleErr);
+        return;
       }
+      setClientScheduleError(null);
       const targetAssignees = selectedAssigneeIds.length > 0 ? selectedAssigneeIds : [createData.assigneeId];
       setStartTransition(async () => {
           const clientObj = branchClients.find((c) => String(c.id) === String(createData.clientInstitutionId));
@@ -576,6 +559,7 @@ export default function TaskForm({
 
           const result = await createTask({
             clientId: isGeneral ? undefined : createData.clientInstitutionId,
+            standaloneGeneralTask: isGeneral,
             serviceInformation: finalServiceInfo,
             assgineeId: targetAssignees[0],
             assigneeIds: targetAssignees,
@@ -584,28 +568,21 @@ export default function TaskForm({
             department: createData.department,
             priority: createData.priority,
             supervisor: createData.supervisor?.trim() || "",
-            startDate: isGeneral ? (createData.startDate ?? null) : null,
-            deadline: isGeneral ? (createData.deadline ?? null) : null,
+            startDate: null,
+            deadline: null,
             extraTimeMinutes: Math.round(Number(createData.extraTimeHours ?? 0) * 60),
-            progress: isGeneral && createData.status === TaskStatus.completed
-              ? 100
-              : Number(createData.progress ?? 0),
-            completedAt:
-              isGeneral && createData.status === TaskStatus.completed
-                ? (createData.completedAt ?? new Date())
-                : null,
+            progress: 0,
+            completedAt: null,
             isPersonal: false,
-            features: isGeneral && taskFeatures.length ? taskFeatures : undefined,
-            clientSchedule: isGeneral ? undefined : buildClientSchedulePayload(clientSchedule),
-            schedule: isGeneral
-              ? undefined
-              : {
-                  workingDays: clientSchedule.workingDays?.length
-                    ? clientSchedule.workingDays
-                    : [...DEFAULT_COMPANY_WORKING_DAYS],
-                  holidays: clientSchedule.holidays ?? [],
-                  hours: clientSchedule.companyWorkingHours,
-                },
+            features: !isGeneral && taskFeatures.length ? taskFeatures : undefined,
+            clientSchedule: buildClientSchedulePayload(clientSchedule),
+            schedule: {
+              workingDays: clientSchedule.workingDays?.length
+                ? clientSchedule.workingDays
+                : [...DEFAULT_COMPANY_WORKING_DAYS],
+              holidays: clientSchedule.holidays ?? [],
+              hours: clientSchedule.companyWorkingHours,
+            },
           });
         if (result?.success) {
           const createdCount = Number((result as { meta?: { count?: number } })?.meta?.count);
@@ -970,7 +947,7 @@ export default function TaskForm({
           />
         )}
 
-        {((isCreate && taskKind === "client") || canEditClientSchedule) && (
+        {((isCreate && taskKind) || canEditClientSchedule) && (
           <StandaloneClientScheduleSection
             value={clientSchedule}
             onChange={(next) => {
@@ -1151,7 +1128,7 @@ export default function TaskForm({
               compact={isModal}
             />
 
-            {(!isCreate || taskKind === "general") && (
+            {!isCreate && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 py-1">
                 <DatePicker
                   labelText="Start Date (optional)"
@@ -1181,41 +1158,6 @@ export default function TaskForm({
                   invalid={fieldInvalid("deadline")}
                 />
               </div>
-            )}
-
-            {generalHistoricalAutoComplete ? (
-              <p className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-900">
-                Due date/time is in the past. This general task will be saved as <strong>100% completed</strong> when
-                you create it (no review required).
-              </p>
-            ) : null}
-
-            {isCreate && taskKind === "general" && isDeadlinePast && !generalHistoricalAutoComplete && (
-              <SelectElement
-                disbaleSelect={transiton || session.data?.user.role === "user"}
-                labelText="Select Task Status"
-                placeholder="Select Status"
-                value={watchedStatus}
-                defaultValue={watchedStatus}
-                errorMessage={fieldMessage("status")}
-                invalid={fieldInvalid("status")}
-                elements={taskStatus.filter(
-                  (s) => s !== TaskStatus.pending && s !== TaskStatus.in_progress && s !== TaskStatus.on_hold,
-                )}
-                compact={isModal}
-                onChange={(value) => {
-                  const status = value as TaskStatus;
-                  setValue("status", status, { shouldValidate: true });
-                  if (status === TaskStatus.completed) {
-                    setValue("progress", 100, { shouldValidate: true });
-                    if (!getValues("completedAt")) {
-                      setValue("completedAt", defaultDueDate(), { shouldValidate: true });
-                    }
-                  } else if (getValues("progress") === 100) {
-                    setValue("progress", 0, { shouldValidate: true });
-                  }
-                }}
-              />
             )}
 
             {!isCreate && (

@@ -365,6 +365,22 @@ export const createTask = async (req, res) => {
       return res.status(400).json({ success: false, error: "Assignee not found" });
     }
 
+    const standaloneGeneralTask = Boolean(data.standaloneGeneralTask);
+
+    if (standaloneGeneralTask && data.clientId) {
+      return res.status(400).json({
+        success: false,
+        error: "General tasks cannot be linked to a client.",
+      });
+    }
+
+    if (standaloneGeneralTask && !data.clientSchedule) {
+      return res.status(400).json({
+        success: false,
+        error: "General tasks require scheduling (date, time, or recurring pattern).",
+      });
+    }
+
     if (data.clientId) {
       const scopedClient = await prisma.client.findFirst({
         where: mergeWhere({ id: data.clientId }, clientBranchWhere(scope)),
@@ -386,7 +402,9 @@ export const createTask = async (req, res) => {
 
     const createdTasks = [];
     const manager = isScheduleManager(scope.user?.role ?? req.session?.user?.role);
-    const useClientSchedule = Boolean(data.clientId && data.clientSchedule);
+    const useClientSchedule = Boolean(
+      data.clientSchedule && (data.clientId || standaloneGeneralTask),
+    );
     let scheduleOccurrences = [];
 
     if (useClientSchedule) {
@@ -423,7 +441,7 @@ export const createTask = async (req, res) => {
       if (!assignee) continue;
       if (denyIfOutOfScope(res, scope, assignee.portfolioId)) continue;
 
-      if (useClientSchedule && occurrence) {
+      if (useClientSchedule && occurrence && data.clientId) {
         const cacheKey = `${data.clientId}:${targetAssigneeId}`;
         if (!duplicateCache.has(cacheKey)) {
           const existing = await prisma.task.findMany({
@@ -453,10 +471,13 @@ export const createTask = async (req, res) => {
         const scheduleFields = standaloneTaskFieldsFromOccurrence(occurrence, targetAssigneeId, companyHours);
         const features = mergeDeliverablesIntoFeatures(
           mergeAssignedByOnCreate(
-            buildStandaloneClientFeatures(occurrence, checklist, companyHours, {
-              workingDays: data.schedule?.workingDays,
-              holidays: data.schedule?.holidays,
-            }),
+            {
+              ...buildStandaloneClientFeatures(occurrence, checklist, companyHours, {
+                workingDays: data.schedule?.workingDays,
+                holidays: data.schedule?.holidays,
+              }),
+              ...(standaloneGeneralTask ? { standaloneGeneralTask: true } : {}),
+            },
             scope.user?.id ?? req.session?.user?.id,
           ),
           checklist,
