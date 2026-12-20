@@ -1,6 +1,8 @@
 "use server";
 
+import { revalidatePath } from "next/cache";
 import api from "@/lib/apis/axios";
+import { ROUTES } from "@/lib/constants";
 import { handleError } from "@/lib/error/handle-error";
 import { ActionResponse, ErrorResponse } from "@/lib/types";
 
@@ -163,10 +165,14 @@ export async function archiveProject(id: string): Promise<ActionResponse> {
 export async function deleteProject(id: string): Promise<ActionResponse> {
   try {
     const response = await api.delete(`/api/projects/${id}`);
-    if (response.data?.success) return { success: true };
+    if (response.data?.success) {
+      revalidatePath(ROUTES.projects);
+      revalidatePath(ROUTES.tasks);
+      revalidatePath(ROUTES["my-tasks"]);
+      return { success: true };
+    }
     return { success: false, errors: { message: response.data?.error || "Could not delete project" } };
   } catch (error) {
-    const formatted = handleError({ errors: error, type: "server" }) as ErrorResponse;
     const raw =
       typeof error === "object" &&
       error !== null &&
@@ -174,17 +180,18 @@ export async function deleteProject(id: string): Promise<ActionResponse> {
       typeof (error as { response?: { data?: { error?: string } } }).response?.data?.error === "string"
         ? (error as { response: { data: { error: string } } }).response.data.error
         : "";
-    if (raw && !raw.includes("prisma.")) {
-      return { success: false, errors: { message: raw } };
+    if (raw) {
+      const friendly = raw.includes("Foreign key constraint")
+        ? "Could not delete: some tasks or linked records are still in the database. Restart the backend server with the latest code, then try again."
+        : raw.includes("Transaction") || raw.includes("timeout")
+          ? "Delete took too long. Please try again."
+          : raw;
+      return { success: false, errors: { message: friendly } };
     }
+    const formatted = handleError({ errors: error, type: "server" }) as ErrorResponse;
     return {
       success: false,
-      errors: {
-        message:
-          formatted.errors?.message?.includes("while saving")
-            ? "Could not delete this project. Remove or unlink related records and try again."
-            : formatted.errors?.message || "Could not delete project",
-      },
+      errors: { message: formatted.errors?.message || "Could not delete project" },
     };
   }
 }
