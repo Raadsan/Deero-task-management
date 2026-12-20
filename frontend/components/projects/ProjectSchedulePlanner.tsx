@@ -20,6 +20,7 @@ import {
   DraftTask,
   effectiveDurationMode,
   ensureCycleDraftTasks,
+  contractTaskOrdinal,
   filterTasksForBillingCycle,
   formatDurationLabel,
   formatIsoDate,
@@ -408,7 +409,7 @@ export default function ProjectSchedulePlanner({
     .slice()
     .sort((left, right) => {
       const value = (task: DraftTask) => {
-        if (sortKey === "task") return taskLabel(task, services);
+        if (sortKey === "task") return taskLabel(task, services, tasks);
         if (sortKey === "service") return task.serviceName;
         if (sortKey === "employee") return staffName(staff, task.assigneeId);
         return task.scheduledDate || "9999-99-99";
@@ -716,14 +717,14 @@ export default function ProjectSchedulePlanner({
                         <button
                           key={task.clientKey}
                           type="button"
-                          title={`${taskLabel(task, services)} · ${staffName(staff, task.assigneeId)}`}
+                          title={`${taskLabel(task, services, tasks)} · ${staffName(staff, task.assigneeId)}`}
                           onClick={(event) => {
                             event.stopPropagation();
                             openTask(cell.date, task.clientKey);
                           }}
                           className={cn("flex h-[18px] w-full min-w-0 items-center gap-1 truncate rounded px-1 text-left text-[10px] leading-none sm:h-5 sm:text-[11px]", serviceColor(task.serviceId))}
                         >
-                          <span className="min-w-0 flex-1 truncate">{taskLabel(task, services)}</span>
+                          <span className="min-w-0 flex-1 truncate">{taskLabel(task, services, tasks)}</span>
                           <span className="hidden max-w-[40%] shrink-0 truncate opacity-80 sm:inline">{staffName(staff, task.assigneeId).split(" ")[0]}</span>
                         </button>
                       ))}
@@ -752,7 +753,7 @@ export default function ProjectSchedulePlanner({
                             onClick={() => openTask(cell.date, task.clientKey)}
                             className={cn("flex h-5 w-full min-w-0 items-center gap-1 truncate rounded px-1 text-left text-[11px] leading-none", serviceColor(task.serviceId))}
                           >
-                            <span className="min-w-0 flex-1 truncate">{taskLabel(task, services)}</span>
+                            <span className="min-w-0 flex-1 truncate">{taskLabel(task, services, tasks)}</span>
                             <span className="max-w-[45%] shrink-0 truncate opacity-80">{staffName(staff, task.assigneeId).split(" ")[0]}</span>
                           </button>
                         ))}
@@ -771,7 +772,7 @@ export default function ProjectSchedulePlanner({
                 <select className={cn(fieldClass, "w-56")} value={placeKey} onChange={(event) => setPlaceKey(event.target.value)}>
                   <option value="">Place an unscheduled item</option>
                   {unscheduled.map((task) => (
-                    <option key={task.clientKey} value={task.clientKey}>{taskLabel(task, services)}</option>
+                    <option key={task.clientKey} value={task.clientKey}>{taskLabel(task, services, tasks)}</option>
                   ))}
                 </select>
                 <Button
@@ -796,6 +797,7 @@ export default function ProjectSchedulePlanner({
                 {tasks.filter((task) => task.clientKey === focusKey).map((task) => (
                   <TaskEditor
                     services={services}
+                    allTasks={tasks}
                     key={task.clientKey}
                     task={task}
                     staff={staff}
@@ -863,7 +865,7 @@ export default function ProjectSchedulePlanner({
                       />
                     </td>
                     <td className="pr-2">
-                      <div>{taskLabel(task, services)}</div>
+                      <div>{taskLabel(task, services, tasks)}</div>
                       <input className={cn(fieldClass, "mt-1")} placeholder="Notes" value={task.notes} onChange={(event) => patchTask(task.clientKey, { notes: event.target.value })} />
                       {(warnings.get(task.clientKey) ?? []).map((warning) => (
                         <p
@@ -916,17 +918,18 @@ export default function ProjectSchedulePlanner({
   );
 }
 
-function taskLabel(task: DraftTask, services: DraftService[]) {
+function taskLabel(task: DraftTask, services: DraftService[], allTasks: DraftTask[]) {
   const sub = services.flatMap((service) => service.subServices).find((item) => item.clientKey === task.subServiceKey);
   const label = sub?.name.trim();
   if (!label) return task.name;
-  const number = (/(\d+)\s*$/.exec(task.name)?.[1] ?? "1").padStart(2, "0");
+  const number = String(contractTaskOrdinal(task, allTasks)).padStart(2, "0");
   return `${task.isExtra ? "Extra " : ""}${label} ${number}`;
 }
 
 function TaskEditor({
   task,
   services,
+  allTasks,
   staff,
   warnings,
   highlighted = false,
@@ -937,6 +940,7 @@ function TaskEditor({
 }: {
   task: DraftTask;
   services: DraftService[];
+  allTasks: DraftTask[];
   staff: Staff[];
   warnings: string[];
   highlighted?: boolean;
@@ -951,7 +955,7 @@ function TaskEditor({
     <div data-task-key={task.clientKey} className={cn("rounded-md border border-zinc-100 p-2", highlighted && "border-primary ring-1 ring-primary")}>
       <div className="mb-2 flex items-center justify-between gap-2">
         <div>
-          <p className="text-sm font-medium">{taskLabel(task, services)}</p>
+          <p className="text-sm font-medium">{taskLabel(task, services, allTasks)}</p>
           <p className="text-xs text-zinc-500">{task.serviceName} · {task.subServiceName}</p>
         </div>
         <button type="button" className="text-xs text-zinc-500 hover:underline" onClick={onClear}>Remove from this date</button>

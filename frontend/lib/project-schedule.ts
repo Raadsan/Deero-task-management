@@ -509,9 +509,15 @@ export function ensureCycleDraftTasks(
       const template =
         next.find((task) => task.subServiceKey === sub.clientKey && !task.isExtra) ?? null;
       if (!template) continue;
-      const label = itemLabel(sub);
       while (needed > 0) {
-        const slot = next.filter((task) => task.subServiceKey === sub.clientKey).length + 1;
+        const inCycleAfter = next.filter(
+          (task) =>
+            task.subServiceKey === sub.clientKey
+            && !task.isExtra
+            && taskBillingCycleIndex(task) === cycleIndex,
+        );
+        const slot = inCycleAfter.length + 1;
+        const label = itemLabel(sub);
         next.push({
           ...template,
           id: undefined,
@@ -528,7 +534,7 @@ export function ensureCycleDraftTasks(
       }
     }
   }
-  return next;
+  return renumberContractTaskNames(services, next);
 }
 
 export function applyWeeklyDatesToSubTasks(
@@ -700,8 +706,41 @@ export function workingDates(start: string, end: string, workingDays: number[]) 
 }
 
 function slotIndex(clientKey: string) {
+  const cycleSlot = /-cyc\d+-(\d+)$/.exec(clientKey);
+  if (cycleSlot) return Number(cycleSlot[1]);
   const match = /-(\d+)$/.exec(clientKey);
   return match ? Number(match[1]) : Number.MAX_SAFE_INTEGER;
+}
+
+export function contractTaskOrdinal(task: DraftTask, allTasks: DraftTask[]): number {
+  const cycle = taskBillingCycleIndex(task);
+  const peers = allTasks
+    .filter(
+      (entry) =>
+        !entry.isExtra
+        && entry.subServiceKey === task.subServiceKey
+        && taskBillingCycleIndex(entry) === cycle,
+    )
+    .sort((left, right) => slotIndex(left.clientKey) - slotIndex(right.clientKey) || left.clientKey.localeCompare(right.clientKey));
+  const idx = peers.findIndex((entry) => entry.clientKey === task.clientKey);
+  return idx >= 0 ? idx + 1 : 1;
+}
+
+/** Each sub-service / billing-cycle group uses names … 01, 02, … (not cumulative across cycles). */
+export function renumberContractTaskNames(services: DraftService[], tasks: DraftTask[]): DraftTask[] {
+  if (!tasks.length) return tasks;
+  return tasks.map((task) => {
+    if (task.isExtra) return task;
+    const sub = subForTask(services, task) ?? { name: task.subServiceName || "Item" } as DraftSubService;
+    const label = itemLabel(sub);
+    const ord = contractTaskOrdinal(task, tasks);
+    const name = `${label} ${String(ord).padStart(2, "0")}`;
+    return {
+      ...task,
+      name,
+      description: sub.description?.trim() ? sub.description : name,
+    };
+  });
 }
 
 function belongsToSub(task: DraftTask, subKey: string) {
@@ -713,10 +752,13 @@ function itemLabel(sub: DraftSubService) {
 }
 
 function itemNumber(task: DraftTask) {
+  const fromCyc = /-cyc\d+-(\d+)$/.exec(task.clientKey);
+  if (fromCyc) return String(fromCyc[1]).padStart(2, "0");
+  const fromKey = /-(\d+)$/.exec(task.clientKey);
+  if (fromKey) return String(fromKey[1]).padStart(2, "0");
   const fromName = /(\d+)\s*$/.exec(task.name);
   if (fromName) return fromName[1].padStart(2, "0");
-  const fromKey = /-(\d+)$/.exec(task.clientKey);
-  return fromKey ? String(fromKey[1]).padStart(2, "0") : "01";
+  return "01";
 }
 
 function reuseTask(service: DraftService, sub: DraftSubService, prev: DraftTask, label: string): DraftTask {
@@ -807,7 +849,7 @@ export function syncDraftTasks(services: DraftService[], existing: DraftTask[]):
     }
   }
 
-  return next;
+  return renumberContractTaskNames(services, next);
 }
 
 export function tasksMatch(left: DraftTask[], right: DraftTask[]) {
