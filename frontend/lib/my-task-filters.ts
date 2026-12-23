@@ -138,7 +138,19 @@ export const MY_TASK_CLIENT_INTERNAL = "__internal__";
 
 export type MyTaskClientFilter = "all" | string;
 
+function isProjectAssignedTask(task: Task) {
+  return Boolean(task.projectId ?? task.project?.id);
+}
+
+/** Match admin Tasks management: project tasks use the project owner, not a stray clientTask row. */
 export function resolveMyTaskClientId(task: Task): string {
+  if (isProjectAssignedTask(task)) {
+    const projectClientId = String(
+      task.project?.clientId ?? task.project?.client?.id ?? "",
+    ).trim();
+    if (projectClientId) return projectClientId;
+  }
+
   const institutionId = String(task.institutions?.[0]?.id ?? "").trim();
   if (institutionId) return institutionId;
 
@@ -151,6 +163,11 @@ export function resolveMyTaskClientId(task: Task): string {
 }
 
 export function resolveMyTaskClientLabel(task: Task): string {
+  if (isProjectAssignedTask(task)) {
+    const projectClient = String(task.project?.client?.institution ?? "").trim();
+    if (projectClient) return projectClient;
+  }
+
   const institution = String(task.institutions?.[0]?.institution ?? "").trim();
   if (institution) return institution;
 

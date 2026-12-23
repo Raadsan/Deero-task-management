@@ -491,9 +491,15 @@ export function getTaskTableLabels(task: {
   description?: string | null;
   institutions?: Array<{ institution?: string; id?: string }> | null;
   department?: string | null;
+  projectId?: string | null;
+  project?: { client?: { institution?: string | null } | null } | null;
 }) {
   const combined = String(task.serviceInformation ?? "").trim();
-  const linkedClient = String(task.institutions?.[0]?.institution ?? "").trim();
+  const projectClient = String(task.project?.client?.institution ?? "").trim();
+  const linkedClient =
+    (task.projectId || task.project?.client?.institution) && projectClient
+      ? projectClient
+      : String(task.institutions?.[0]?.institution ?? "").trim();
 
   // Split by " - "
   const parts = combined
