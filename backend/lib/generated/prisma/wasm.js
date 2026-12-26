@@ -1289,6 +1289,7 @@ exports.TaskStatus = exports.$Enums.TaskStatus = {
   pending_review: 'pending_review',
   overdue: 'overdue',
   on_hold: 'on_hold',
+  excused: 'excused',
   completed: 'completed'
 };
 

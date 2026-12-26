@@ -14,6 +14,7 @@ import { customerReceiptApi, type CustomerReceipt } from "@/lib/api/accounting/r
 import A4ReceiptSheet, { PaymentMethodEntry } from "./A4ReceiptSheet";
 import { useBranchTheme } from "@/components/branding/BranchThemeProvider";
 import { resolveBranchLogoUrl } from "@/lib/portfolio-branding";
+import { displayContactEmail } from "@/lib/contact-display";
 
 interface Props {
   open: boolean;
@@ -67,10 +68,7 @@ export default function ReceiptViewModal({
     current.receipt_number ||
     (current.id ? `#DADVRV${new Date(current.receipt_date || Date.now()).getFullYear().toString().slice(-2)} ${String(current.id).padStart(3, "0")}` : "#DADVRV000");
 
-  const contactEmail =
-    customerObj.email ||
-    clientObj.email ||
-    "-------------------";
+  const contactEmail = displayContactEmail(customerObj.email || clientObj.email, "-------------------");
 
   const receiptTo =
     clientObj.institution ||

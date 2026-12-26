@@ -1866,6 +1866,7 @@ enum TaskStatus {
   pending_review
   overdue
   on_hold
+  excused
   completed
 }
 

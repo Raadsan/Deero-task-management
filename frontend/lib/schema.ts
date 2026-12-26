@@ -16,6 +16,7 @@ export const TaskStatus = {
   pending_review: "pending_review",
   overdue: "overdue",
   on_hold: "on_hold",
+  excused: "excused",
   completed: "completed",
 } as const;
 export type TaskStatus = (typeof TaskStatus)[keyof typeof TaskStatus];

@@ -170,6 +170,7 @@ export function resolveTaskDisplayStatus(
   const dbStatus = String(task.status || "pending").toLowerCase();
   if (dbStatus === "completed") return "completed";
   if (dbStatus === "pending_review") return "pending_review";
+  if (dbStatus === "excused") return "excused";
   const progress = Number(task.progress ?? 0);
   if (scheduled.scheduled && scheduled.status) {
     return scheduled.status as TaskDisplayStatus;
@@ -744,6 +745,8 @@ export function formatPhoneNumber(
     return phoneNumber.substring(4);
   }
 }
+
+export { displayContactEmail, visibleClientEmail } from "./contact-display";
 
 export function formatClientDisplayId(client: {
   clientCode?: string | null;

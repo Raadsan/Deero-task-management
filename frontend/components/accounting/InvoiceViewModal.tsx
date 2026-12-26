@@ -11,6 +11,7 @@ import A4InvoiceSheet, { InvoiceLineItem, PaymentMethodEntry } from "./A4Invoice
 import AccountingConfirmDialog from "./AccountingConfirmDialog";
 import { useBranchTheme } from "@/components/branding/BranchThemeProvider";
 import { resolveBranchLogoUrl } from "@/lib/portfolio-branding";
+import { displayContactEmail } from "@/lib/contact-display";
 
 interface Props {
   open: boolean;
@@ -79,12 +80,12 @@ export default function InvoiceViewModal({ open, onOpenChange, invoice, autoPrin
 
   const invoiceNo = currentInvoice?.invoice_number || (currentInvoice?.id ? `INV-${currentInvoice.id}` : "INV-0000");
 
-  const contactEmail =
+  const contactEmail = displayContactEmail(
     meta?.contact_email ||
-    customerObj?.email ||
-    customerObj?.client?.email ||
-    directClient?.email ||
-    "—";
+      customerObj?.email ||
+      customerObj?.client?.email ||
+      directClient?.email,
+  );
 
   const invoiceTo =
     meta?.invoice_to ||
@@ -122,6 +123,21 @@ export default function InvoiceViewModal({ open, onOpenChange, invoice, autoPrin
   // Lines mapping: check meta.items first for full subservice details, then customer_invoice_lines
   const lines: InvoiceLineItem[] = useMemo(() => {
     if (!currentInvoice) return [];
+    const projectItems = (currentInvoice as CustomerInvoice)?.invoice_display_items;
+    if (Array.isArray(projectItems) && projectItems.length > 0) {
+      return projectItems.map((item: any, idx: number) => ({
+        id: idx + 1,
+        service_type: item.service_type || "Service",
+        description: item.description || "",
+        quantity: Number(item.qty || item.quantity || 1),
+        rate: Number(item.rate || item.unit_price || 0),
+        is_free: Boolean(item.is_free || Number(item.rate || item.unit_price || 0) === 0),
+        amount:
+          Number(item.qty || item.quantity || 1) *
+          Number(item.rate || item.unit_price || 0) *
+          (1 - Number(item.discount_percent || 0) / 100),
+      }));
+    }
     if (Array.isArray(meta?.items) && meta.items.length > 0) {
       return meta.items.map((item: any, idx: number) => ({
         id: idx + 1,
@@ -154,7 +170,7 @@ export default function InvoiceViewModal({ open, onOpenChange, invoice, autoPrin
         amount: Number(line.subtotal || Number(line.quantity || 1) * Number(line.unit_price || 0)),
       };
     });
-  }, [currentInvoice, meta]);
+  }, [currentInvoice, meta, (currentInvoice as CustomerInvoice | null)?.invoice_display_items]);
 
   const subtotal =
     Number(currentInvoice?.amount_untaxed || 0) ||
@@ -239,44 +255,6 @@ export default function InvoiceViewModal({ open, onOpenChange, invoice, autoPrin
     }
   };
 
-  const statusColors: Record<string, string> = {
-    draft: "bg-zinc-100 text-zinc-700 border-zinc-200",
-    posted: "bg-blue-50 text-blue-700 border-blue-200",
-    partial: "bg-orange-50 text-orange-700 border-orange-200",
-    paid: "bg-emerald-50 text-emerald-700 border-emerald-200",
-    cancelled: "bg-rose-50 text-rose-700 border-rose-200",
-    overdue: "bg-red-100 text-red-700 border-red-300 ring-1 ring-red-200",
-    DRAFT: "bg-zinc-100 text-zinc-700 border-zinc-200",
-    UNPAID: "bg-rose-50 text-rose-700 border-rose-200",
-    PARTIALLY_PAID: "bg-orange-50 text-orange-700 border-orange-200",
-    PAID: "bg-emerald-50 text-emerald-700 border-emerald-200",
-    OVERDUE: "bg-red-100 text-red-700 border-red-300 ring-1 ring-red-200",
-    CANCELLED: "bg-zinc-100 text-zinc-500 border-zinc-200",
-  };
-
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const dueDate = currentInvoice?.due_date ? new Date(currentInvoice.due_date) : null;
-  if (dueDate) dueDate.setHours(0, 0, 0, 0);
-  const isOverdue =
-    currentInvoice?.state === "posted" &&
-    currentInvoice?.payment_state === "not_paid" &&
-    dueDate !== null &&
-    dueDate < today;
-
-  const currentStatus = currentInvoice?.display_status
-    || (currentInvoice?.state === "cancelled"
-      ? "CANCELLED"
-      : currentInvoice?.payment_state === "paid"
-      ? "PAID"
-      : currentInvoice?.payment_state === "partial"
-      ? "PARTIALLY_PAID"
-      : isOverdue
-      ? "OVERDUE"
-      : currentInvoice?.state === "posted"
-      ? "UNPAID"
-      : "DRAFT");
-
   if (!currentInvoice) return null;
 
   return (
@@ -294,13 +272,6 @@ export default function InvoiceViewModal({ open, onOpenChange, invoice, autoPrin
               </DialogTitle>
               <p className="text-xs text-zinc-500">Standard Customer Sales Invoice</p>
             </div>
-            <span
-              className={`ml-2 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider rounded-full border ${
-                statusColors[currentStatus] || "bg-zinc-100"
-              }`}
-            >
-              {currentStatus}
-            </span>
           </div>
 
           <div className="flex items-center gap-2">
@@ -340,12 +311,12 @@ export default function InvoiceViewModal({ open, onOpenChange, invoice, autoPrin
           contactPerson={contactPerson}
           phone={contactPhone}
           email={contactEmail}
-          status={currentStatus}
-          installmentAmount={installmentAmount}
+          invoiceTotal={grandTotal}
           previousDebt={previousDebt}
           invoiceAmount={invoiceAmount}
           advance={advanceApplied}
           cashPaid={cashPaid}
+          totalPaid={Number(currentInvoice.paid_amount || 0)}
           netDue={netDue}
           installmentLabel={installmentLabel}
         />
@@ -456,19 +427,6 @@ export default function InvoiceViewModal({ open, onOpenChange, invoice, autoPrin
   );
 }
 
-function milestoneName(value?: string | null) {
-  const labels: Record<string, string> = {
-    CONTRACT_START: "Advance",
-    AFTER_1_MONTH: "After 1 Month",
-    AFTER_3_MONTHS: "After 3 Months",
-    AFTER_6_MONTHS: "After 6 Months",
-    AFTER_12_MONTHS: "After 12 Months",
-    CONTRACT_COMPLETION: "Contract Completion",
-  };
-  if (!value) return "—";
-  return labels[value] || value.replace(/_/g, " ");
-}
-
 function detailDate(value?: string | null) {
   if (!value) return "—";
   const date = new Date(value);
@@ -476,8 +434,32 @@ function detailDate(value?: string | null) {
   return date.toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" });
 }
 
+function pillDate(value?: string | null) {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleDateString("en-US", { month: "numeric", day: "numeric", year: "2-digit" });
+}
+
 function moneyText(value: number) {
   return `$${Number(value || 0).toFixed(2)}`;
+}
+
+function moneyTextOrDash(value: number) {
+  return Number(value || 0) > 0.005 ? moneyText(value) : "—";
+}
+
+function invoiceDetailStatusLabel(
+  invoice: CustomerInvoice,
+  netDue: number,
+  advance: number,
+  cashPaid: number,
+): string {
+  if (invoice.state === "cancelled") return "Cancelled";
+  if (invoice.state !== "posted") return "Draft";
+  if (netDue <= 0.005) return "Paid";
+  if (advance > 0.005 || cashPaid > 0.005) return "Partial";
+  return "Unpaid";
 }
 
 function InvoiceDetails({
@@ -486,12 +468,12 @@ function InvoiceDetails({
   contactPerson,
   phone,
   email,
-  status,
-  installmentAmount,
+  invoiceTotal,
   previousDebt,
   invoiceAmount,
   advance,
   cashPaid,
+  totalPaid,
   netDue,
   installmentLabel,
 }: {
@@ -500,103 +482,220 @@ function InvoiceDetails({
   contactPerson: string;
   phone: string;
   email: string;
-  status: string;
-  installmentAmount: number;
+  invoiceTotal: number;
   previousDebt: number;
   invoiceAmount: number;
   advance: number;
   cashPaid: number;
+  totalPaid: number;
   netDue: number;
   installmentLabel: string;
 }) {
-  const address = invoice.client?.address || invoice.customers?.client?.address || "—";
   const payments = invoice.payment_history || [];
-  const duration = invoice.contract_duration
-    || [detailDate(invoice.contract_start), detailDate(invoice.contract_end)].filter((value) => value !== "—").join(" – ")
+  const installmentText = invoice.installment_label || installmentLabel || "—";
+  const duration =
+    invoice.contract_duration
+    || [detailDate(invoice.contract_start), detailDate(invoice.contract_end)]
+      .filter((value) => value !== "—")
+      .join(" – ")
     || "—";
+  const total = Number(invoiceTotal || invoice.amount_total || 0);
+  const isFullyPaid = netDue <= 0.005 && total > 0.005;
+  const tax = Number(invoice.amount_tax || 0);
+  const statusLabel = invoiceDetailStatusLabel(invoice, netDue, advance, cashPaid);
   return (
-    <div className="max-h-[42vh] space-y-4 overflow-y-auto border-b border-zinc-200 bg-white px-5 py-4 text-xs text-zinc-700">
-      <DetailBlock title="Invoice">
-        <Detail label="Invoice number" value={invoice.invoice_number || "—"} />
-        <Detail label="Invoice date" value={detailDate(invoice.invoice_date)} />
-        <Detail label="Due date" value={detailDate(invoice.due_date)} />
-        <Detail label="Status" value={status.replace(/_/g, " ")} />
-      </DetailBlock>
-      <DetailBlock title="Customer">
-        <Detail label="Client name" value={customerName} />
-        <Detail label="Contact person" value={contactPerson || "—"} />
-        <Detail label="Phone" value={phone || "—"} />
-        <Detail label="Email" value={email || "—"} />
-        <Detail label="Address" value={address} />
-      </DetailBlock>
-      <DetailBlock title="Contract">
-        <Detail label="Contract number" value={invoice.contract_number || "—"} />
-        <Detail label="Contract title" value={invoice.contract_title || "—"} />
-        <Detail label="Duration" value={duration} />
-        <Detail label="Contract amount" value={invoice.contract_amount != null ? moneyText(Number(invoice.contract_amount)) : "—"} />
-        <Detail label="Payment terms" value={invoice.contract_payment_terms || "—"} />
-      </DetailBlock>
-      <DetailBlock title="Installment">
-        <Detail label="Installment" value={invoice.installment_label || installmentLabel || "—"} />
-        <Detail label="Percentage" value={invoice.installment_percentage != null ? `${invoice.installment_percentage}%` : "—"} />
-        <Detail label="Milestone" value={milestoneName(invoice.installment_milestone)} />
-        <Detail label="Scheduled due date" value={detailDate(invoice.installment_due_date || invoice.due_date)} />
-      </DetailBlock>
-      <DetailBlock title="Financial summary">
-        <Detail label="Contract installment amount" value={moneyText(installmentAmount)} />
-        <Detail label="Previous outstanding balance" value={moneyText(previousDebt)} />
-        <Detail label="Advance/credit applied" value={moneyText(advance)} />
-        <Detail label="Invoice amount" value={moneyText(invoiceAmount)} />
-        <Detail label="Amount paid" value={moneyText(cashPaid)} />
-        <Detail label="Balance due" value={moneyText(netDue)} />
-      </DetailBlock>
-      <div>
-        <p className="mb-2 text-[11px] font-bold uppercase tracking-wide text-zinc-500">Payment history</p>
-        {payments.length === 0 ? (
-          <p className="text-zinc-500">No cash receipt has been recorded for this invoice. Advance credit is not a receipt.</p>
-        ) : (
-          <table className="w-full border-collapse text-left">
-            <thead>
-              <tr className="border-b border-zinc-200 text-[10px] uppercase tracking-wide text-zinc-500">
-                <th className="py-1 pr-2 font-semibold">Date</th>
-                <th className="py-1 pr-2 font-semibold">Receipt</th>
-                <th className="py-1 pr-2 font-semibold">Method</th>
-                <th className="py-1 pr-2 font-semibold">Amount</th>
-                <th className="py-1 font-semibold">Reference</th>
-              </tr>
-            </thead>
-            <tbody>
-              {payments.map((payment, index) => (
-                <tr key={`${payment.receipt_number || "receipt"}-${index}`} className="border-b border-zinc-100">
-                  <td className="py-1.5 pr-2">{detailDate(payment.date)}</td>
-                  <td className="py-1.5 pr-2">{payment.receipt_number || "—"}</td>
-                  <td className="py-1.5 pr-2">{payment.method || "—"}</td>
-                  <td className="py-1.5 pr-2">{moneyText(Number(payment.amount || 0))}</td>
-                  <td className="py-1.5">{payment.reference || "—"}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
+    <div className="shrink-0 border-b border-zinc-200 bg-white">
+      <div className="bg-primary px-5 py-3 text-primary-foreground">
+        <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:gap-3">
+          <div className="min-w-0 flex-1 lg:max-w-[38%]">
+            <p className="text-[9px] font-bold uppercase tracking-[0.18em] text-primary-foreground/75">Bill to</p>
+            <p className="mt-0.5 truncate text-base font-bold leading-tight sm:text-lg">{customerName}</p>
+            <p className="mt-0.5 truncate text-[11px] text-primary-foreground/88 sm:text-xs">
+              {[contactPerson !== customerName ? contactPerson : null, phone !== "—" ? phone : null, email !== "—" ? email : null]
+                .filter(Boolean)
+                .join(" · ") || "—"}
+            </p>
+          </div>
+
+          <div className="grid w-full min-w-0 grid-cols-2 gap-px overflow-hidden rounded-md ring-1 ring-primary-foreground/20 sm:grid-cols-4 lg:flex-1 lg:max-w-[26rem]">
+            <SummaryPill label="Invoice" value={invoice.invoice_number || "—"} />
+            <SummaryPill label="Invoiced" value={pillDate(invoice.invoice_date)} />
+            <SummaryPill label="Due" value={pillDate(invoice.due_date)} />
+            <SummaryPill label="Status" value={statusLabel} last emphasize={statusLabel} />
+          </div>
+
+          <div className="shrink-0 text-left lg:min-w-[6.5rem] lg:text-right">
+            <p className="text-[9px] font-bold uppercase tracking-widest text-primary-foreground/75">Invoice total</p>
+            <p className="text-2xl font-black tabular-nums leading-none tracking-tight sm:text-[1.65rem]">{moneyText(total)}</p>
+            {tax > 0.005 ? (
+              <p className="mt-0.5 text-[10px] text-primary-foreground/80">incl. tax {moneyText(tax)}</p>
+            ) : null}
+            <p className="mt-1 text-[11px] font-semibold leading-snug text-primary-foreground/95">
+              {isFullyPaid ? (
+                <span className="text-emerald-100">Paid in full</span>
+              ) : (
+                <>
+                  Paid {moneyText(totalPaid)}
+                  <span className="opacity-60"> · </span>
+                  Due {moneyText(netDue)}
+                </>
+              )}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div className="grid max-h-[34vh] grid-cols-1 gap-3 overflow-y-auto border-t border-zinc-100 bg-zinc-50/60 px-5 py-4 sm:grid-cols-2 sm:gap-4">
+        <section className="min-w-0 rounded-xl border border-zinc-200/90 bg-white p-3.5 shadow-xs sm:p-4">
+          <h4 className="mb-2 text-[10px] font-bold uppercase tracking-wide text-primary">Contract & billing</h4>
+          <div className="grid gap-x-4 gap-y-2.5 sm:grid-cols-2">
+            <KeyFact label="Contract" value={invoice.contract_number || "—"} />
+            <KeyFact label="Title" value={invoice.contract_title || "—"} />
+            <KeyFact label="Duration" value={duration} className="sm:col-span-2" noTruncate />
+            <KeyFact label="Installment" value={installmentText} className="sm:col-span-2" />
+            {invoice.contract_amount != null ? (
+              <KeyFact label="Contract total" value={moneyText(Number(invoice.contract_amount))} />
+            ) : null}
+          </div>
+        </section>
+
+        <section className="flex min-w-0 flex-col rounded-xl border border-zinc-200/90 bg-white p-3.5 shadow-xs sm:p-4">
+          <h4 className="mb-2 text-[10px] font-bold uppercase tracking-wide text-primary">Payment</h4>
+          <ul className="mb-2 divide-y divide-zinc-100 rounded-lg border border-zinc-100 text-xs">
+            {previousDebt > 0.005 ? <PaymentRow label="Prior balance" value={moneyText(previousDebt)} /> : null}
+            {advance > 0.005 ? <PaymentRow label="Credit applied" value={moneyText(advance)} /> : null}
+            <PaymentRow label="Invoice amount" value={moneyText(invoiceAmount)} bold />
+            <PaymentRow label="Cash received" value={moneyTextOrDash(cashPaid)} positive={cashPaid > 0.005} />
+            <PaymentRow
+              label="Balance due"
+              value={moneyText(netDue)}
+              warn={netDue > 0.005}
+              positive={isFullyPaid}
+              bold
+            />
+          </ul>
+
+          {payments.length > 0 ? (
+            <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-zinc-200">
+              <table className="w-full text-left text-[11px]">
+                <thead className="bg-primary text-[10px] uppercase text-primary-foreground">
+                  <tr>
+                    <th className="px-2.5 py-1.5 font-semibold">Date</th>
+                    <th className="px-2.5 py-1.5 font-semibold">Receipt</th>
+                    <th className="px-2.5 py-1.5 text-right font-semibold">Amount</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {payments.map((payment, index) => (
+                    <tr key={`${payment.receipt_number || "r"}-${index}`} className="border-t border-zinc-100">
+                      <td className="px-2.5 py-1.5 text-zinc-600">{detailDate(payment.date)}</td>
+                      <td className="px-2.5 py-1.5">
+                        <span className="font-mono text-[10px] font-bold">{payment.receipt_number || "—"}</span>
+                        {payment.method ? (
+                          <span className="ml-1 text-zinc-500">{payment.method}</span>
+                        ) : null}
+                      </td>
+                      <td className="px-2.5 py-1.5 text-right font-bold tabular-nums text-emerald-700">
+                        {moneyText(Number(payment.amount || 0))}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <p className="text-center text-[11px] text-zinc-500 py-2">No receipt recorded yet.</p>
+          )}
+        </section>
       </div>
     </div>
   );
 }
 
-function DetailBlock({ title, children }: { title: string; children: React.ReactNode }) {
+function SummaryPill({
+  label,
+  value,
+  last,
+  emphasize,
+}: {
+  label: string;
+  value: string;
+  last?: boolean;
+  emphasize?: string;
+}) {
+  const statusTone =
+    emphasize === "Paid"
+      ? "text-emerald-100"
+      : emphasize === "Partial"
+        ? "text-amber-100"
+        : emphasize === "Unpaid"
+          ? "text-rose-100"
+          : "";
   return (
-    <section>
-      <p className="mb-2 text-[11px] font-bold uppercase tracking-wide text-zinc-500">{title}</p>
-      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{children}</div>
-    </section>
+    <span
+      className={`flex min-w-0 flex-col justify-center bg-primary-foreground/10 px-1.5 py-1.5 text-center text-[9px] leading-tight sm:px-2 ${
+        last ? "" : "border-r border-primary-foreground/20"
+      }`}
+    >
+      <span className="font-semibold uppercase tracking-wide opacity-75">{label}</span>
+      <span className={`mt-px truncate text-[11px] font-bold sm:text-xs ${statusTone}`}>{value}</span>
+    </span>
   );
 }
 
-function Detail({ label, value }: { label: string; value: string }) {
+function KeyFact({
+  label,
+  value,
+  className,
+  noTruncate,
+}: {
+  label: string;
+  value: string;
+  className?: string;
+  noTruncate?: boolean;
+}) {
   return (
-    <p>
-      <span className="text-zinc-500">{label}: </span>
-      <span className="font-semibold text-zinc-900">{value}</span>
-    </p>
+    <div className={className}>
+      <span className="block text-[10px] font-semibold uppercase tracking-wide text-zinc-400">{label}</span>
+      <span
+        className={`mt-0.5 block text-sm font-medium text-zinc-900 ${
+          noTruncate ? "whitespace-normal break-words leading-snug" : "truncate"
+        }`}
+      >
+        {value}
+      </span>
+    </div>
   );
 }
+
+function PaymentRow({
+  label,
+  value,
+  bold,
+  positive,
+  warn,
+}: {
+  label: string;
+  value: string;
+  bold?: boolean;
+  positive?: boolean;
+  warn?: boolean;
+}) {
+  return (
+    <li className="flex items-center justify-between gap-2 px-3 py-2">
+      <span className="text-zinc-500">{label}</span>
+      <span
+        className={`tabular-nums ${
+          warn ? "font-bold text-[#ea580c]"
+          : positive ? "font-semibold text-emerald-700"
+          : bold ? "font-bold text-zinc-900"
+          : "font-medium text-zinc-800"
+        }`}
+      >
+        {value}
+      </span>
+    </li>
+  );
+}
+
+

@@ -25,6 +25,7 @@ import InvoiceViewModal from './InvoiceViewModal';
 import A4InvoiceSheet, { type InvoiceLineItem, type PaymentMethodEntry } from './A4InvoiceSheet';
 import { useBranchTheme } from '@/components/branding/BranchThemeProvider';
 import { resolveBranchLogoUrl } from '@/lib/portfolio-branding';
+import { displayContactEmail } from '@/lib/contact-display';
 import { actionBtnDelete, actionBtnEdit, actionBtnView, btnCreatePage, dashboardSelectClass } from '@/lib/dashboard-ui';
 import {
   GRAPHIC_DESIGN,
@@ -137,18 +138,10 @@ function invoiceAmounts(invoice: CustomerInvoice) {
 }
 
 function invoiceStatusKey(invoice: CustomerInvoice) {
-  if (invoice.display_status) return invoice.display_status;
   if (invoice.state === 'cancelled') return 'CANCELLED';
   if (invoice.state !== 'posted') return 'DRAFT';
   const { advance, cash, due } = invoiceAmounts(invoice);
   if (due <= 0.005) return 'PAID';
-  const dueDay = invoice.due_date ? new Date(invoice.due_date) : null;
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  if (dueDay && !Number.isNaN(dueDay.getTime())) {
-    dueDay.setHours(0, 0, 0, 0);
-    if (dueDay < today) return 'OVERDUE';
-  }
   if (advance > 0.005 || cash > 0.005) return 'PARTIALLY_PAID';
   return 'UNPAID';
 }
@@ -371,7 +364,16 @@ export default function CustomerInvoicesPage() {
       invoiced: active.reduce((sum, invoice) => sum + invoiceAmounts(invoice).invoiceAmount, 0),
       received: active.reduce((sum, invoice) => sum + invoiceAmounts(invoice).cash, 0),
       outstanding: active.reduce((sum, invoice) => sum + invoiceAmounts(invoice).due, 0),
-      overdue: active.reduce((sum, invoice) => sum + (invoiceStatusKey(invoice) === 'OVERDUE' ? invoiceAmounts(invoice).due : 0), 0),
+      overdue: active.reduce((sum, invoice) => {
+        const { due } = invoiceAmounts(invoice);
+        if (due <= 0.005) return sum;
+        const dueDay = invoice.due_date ? new Date(invoice.due_date) : null;
+        if (!dueDay || Number.isNaN(dueDay.getTime())) return sum;
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+        dueDay.setHours(0, 0, 0, 0);
+        return dueDay < today ? sum + due : sum;
+      }, 0),
     };
   }, [filtered]);
 
@@ -624,7 +626,20 @@ export default function CustomerInvoicesPage() {
 
     let hydratedLines: Line[] = [];
 
-    if (Array.isArray(meta?.items) && meta.items.length > 0) {
+    const displayItems = (freshInvoice as any)?.invoice_display_items;
+    if (Array.isArray(displayItems) && displayItems.length > 0) {
+      hydratedLines = displayItems.map((item: any, idx: number) => ({
+        product_id: null,
+        service_type: item.service_type || 'Graphic design & Branding',
+        selected_subservice_ids: [],
+        description: item.description || '',
+        quantity: Number(item.qty || item.quantity || 1),
+        unit_price: Number(item.rate || item.unit_price || 0),
+        discount_percent: Number(item.discount_percent || 0),
+        tax_id: invoiceLines[idx]?.tax_id ?? activeTaxId,
+        is_free: Boolean(item.is_free || Number(item.rate || item.unit_price || 0) === 0),
+      }));
+    } else if (Array.isArray(meta?.items) && meta.items.length > 0) {
       hydratedLines = meta.items.map((item: any, idx: number) => ({
         product_id: null,
         service_type: item.service_type || 'Graphic design & Branding',
@@ -1206,7 +1221,9 @@ export default function CustomerInvoicesPage() {
   const selectedClient = (selectedCustomer as any)?.client || (selected as any)?.client;
   const previewContactPerson = form.contact_person || (selectedCustomer ? String((selectedCustomer as any).contact_person || selectedClient?.contactPerson || selectedCustomer.name || '—') : '—');
   const previewInvoiceTo = form.invoice_to || (selectedCustomer ? String((selectedCustomer as any).institution || selectedClient?.institution || selectedCustomer.name || 'Customer') : 'Customer');
-  const previewContactEmail = form.contact_email || (selectedCustomer ? String((selectedCustomer as any).email || selectedClient?.email || '—') : '—');
+  const previewContactEmail = displayContactEmail(
+    form.contact_email || (selectedCustomer ? (selectedCustomer as any).email || selectedClient?.email : undefined),
+  );
   const previewContactPhone = form.contact_phone || (selectedCustomer ? String((selectedCustomer as any).phone || selectedClient?.phone || '—') : '—');
   const previewInvoiceNo = selected?.invoice_number || '#DADV-INV-DRAFT';
   const previewDateStr = new Date(form.invoice_date || today()).toLocaleDateString('en-US', {
@@ -1250,7 +1267,7 @@ export default function CustomerInvoicesPage() {
         </div>
       ))}
     </div>
-    <DashboardDataTable rows={filtered} columns={columns} loading={loading} searchValue={query} onSearchChange={setQuery} searchPlaceholder="Search invoice number or client" emptyText="No customer invoices found" minWidth="1680px" action={<button onClick={createInvoice} className={btnCreatePage}><Plus className="size-4" /> New invoice</button>} filters={<><select value={customerFilter} onChange={(event) => setCustomerFilter(event.target.value)} className={dashboardSelectClass}><option value="all">All customers</option>{customers.map((item) => <option key={item.id} value={item.id}>{String(item.name)}</option>)}</select><select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} className={dashboardSelectClass}><option value="all">All payment statuses</option><option value="UNPAID">Unpaid</option><option value="PARTIALLY_PAID">Partially paid</option><option value="PAID">Paid</option><option value="OVERDUE">Overdue</option><option value="DRAFT">Draft</option><option value="CANCELLED">Cancelled</option></select><select value={contractFilter} onChange={(event) => setContractFilter(event.target.value)} className={dashboardSelectClass}><option value="all">All contracts</option>{contractOptions.map((number) => <option key={number} value={number}>{number}</option>)}</select><select value={currencyFilter} onChange={(event) => setCurrencyFilter(event.target.value)} className={dashboardSelectClass}><option value="all">All currencies</option>{currencies.map((item) => <option key={item.id} value={item.id}>{String(item.code)}</option>)}</select><input type="date" value={dateFrom} onChange={(event) => setDateFrom(event.target.value)} className={dashboardSelectClass} /><input type="date" value={dateTo} onChange={(event) => setDateTo(event.target.value)} className={dashboardSelectClass} /><button onClick={() => void load()} className="flex size-[42px] items-center justify-center rounded-md border border-zinc-200 bg-white"><RefreshCw className={`size-4 ${loading ? 'animate-spin' : ''}`} /></button></>} />
+    <DashboardDataTable rows={filtered} columns={columns} loading={loading} searchValue={query} onSearchChange={setQuery} searchPlaceholder="Search invoice number or client" emptyText="No customer invoices found" minWidth="1680px" action={<button onClick={createInvoice} className={btnCreatePage}><Plus className="size-4" /> New invoice</button>} filters={<><select value={customerFilter} onChange={(event) => setCustomerFilter(event.target.value)} className={dashboardSelectClass}><option value="all">All customers</option>{customers.map((item) => <option key={item.id} value={item.id}>{String(item.name)}</option>)}</select><select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} className={dashboardSelectClass}><option value="all">All payment statuses</option><option value="UNPAID">Unpaid</option><option value="PARTIALLY_PAID">Partially paid</option><option value="PAID">Paid</option><option value="DRAFT">Draft</option><option value="CANCELLED">Cancelled</option></select><select value={contractFilter} onChange={(event) => setContractFilter(event.target.value)} className={dashboardSelectClass}><option value="all">All contracts</option>{contractOptions.map((number) => <option key={number} value={number}>{number}</option>)}</select><select value={currencyFilter} onChange={(event) => setCurrencyFilter(event.target.value)} className={dashboardSelectClass}><option value="all">All currencies</option>{currencies.map((item) => <option key={item.id} value={item.id}>{String(item.code)}</option>)}</select><input type="date" value={dateFrom} onChange={(event) => setDateFrom(event.target.value)} className={dashboardSelectClass} /><input type="date" value={dateTo} onChange={(event) => setDateTo(event.target.value)} className={dashboardSelectClass} /><button onClick={() => void load()} className="flex size-[42px] items-center justify-center rounded-md border border-zinc-200 bg-white"><RefreshCw className={`size-4 ${loading ? 'animate-spin' : ''}`} /></button></>} />
     
     <Dialog open={open} onOpenChange={(value) => !saving && setOpen(value)}>
       <DialogContent showCloseButton={false} className="max-h-[95vh] w-full !max-w-[980px] overflow-y-auto rounded-2xl">
@@ -2053,7 +2070,19 @@ function Field({ label, value, set, type = 'text', optional, disabled }: { label
 function Total({ label, value, strong }: { label: string; value: number; strong?: boolean }) { return <div className={`flex justify-between py-1 ${strong ? 'text-base font-bold' : ''}`}><span>{label}</span><span>{value.toFixed(2)}</span></div>; }
 function Status({ invoice }: { invoice: CustomerInvoice }) {
   const key = invoiceStatusKey(invoice);
-  const labels: Record<string, string> = { DRAFT: 'DRAFT', UNPAID: 'UNPAID', PARTIALLY_PAID: 'PARTIALLY PAID', PAID: 'PAID', OVERDUE: 'OVERDUE', CANCELLED: 'CANCELLED' };
-  const styles: Record<string, string> = { DRAFT: 'bg-zinc-100 text-zinc-700', UNPAID: 'bg-rose-50 text-rose-700', PARTIALLY_PAID: 'bg-orange-50 text-orange-700', PAID: 'bg-emerald-50 text-emerald-700', OVERDUE: 'bg-red-100 text-red-700 ring-1 ring-red-300', CANCELLED: 'bg-zinc-100 text-zinc-500' };
+  const labels: Record<string, string> = {
+    DRAFT: 'DRAFT',
+    UNPAID: 'UNPAID',
+    PARTIALLY_PAID: 'PARTIALLY PAID',
+    PAID: 'PAID',
+    CANCELLED: 'CANCELLED',
+  };
+  const styles: Record<string, string> = {
+    DRAFT: 'bg-zinc-100 text-zinc-700',
+    UNPAID: 'bg-rose-50 text-rose-700',
+    PARTIALLY_PAID: 'bg-orange-50 text-orange-700',
+    PAID: 'bg-emerald-50 text-emerald-700',
+    CANCELLED: 'bg-zinc-100 text-zinc-500',
+  };
   return <span className={`rounded-full px-2.5 py-1 text-[10px] font-semibold ${styles[key] || styles.DRAFT}`}>{labels[key] || key}</span>;
 }

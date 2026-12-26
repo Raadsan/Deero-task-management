@@ -16,6 +16,10 @@ import {
   presentInstallmentStatus,
   storedInstallmentStatus,
 } from "./contract-installment-status.js";
+import {
+  invoiceDisplayItemsFromProject,
+  projectInvoiceDisplayForContract,
+} from "./project-invoice-display.js";
 
 export { presentInstallmentStatus, presentInstallmentScheduleStatus };
 
@@ -126,9 +130,10 @@ async function createPostedInstallmentInvoice(installment, contract) {
   const dueDay = isoDay(installment.dueDate);
   const today = zonedNowParts(new Date()).date;
   const invoiceDay = dueDay && dueDay < today ? dueDay : today;
-  const number = String(installment.installmentNumber || 1).padStart(2, "0");
-  const percentage = installment.percentage != null ? `${installment.percentage}% · ` : "";
-  const description = `Contract ${contract.contractNumber} · Payment ${number} · ${percentage}${installment.dueMilestone || "Scheduled payment"}`;
+  const amount = money(installment.dueAmount);
+  const projectDisplay = await projectInvoiceDisplayForContract(contract.id, contract.projectId);
+  const displayItems = invoiceDisplayItemsFromProject(projectDisplay, amount);
+  const lineDescription = displayItems?.[0]?.description || projectDisplay?.serviceType || contract.contractNumber;
   const prepared = await prepareInvoice({
     client_id: contract.clientId,
     contract_id: contract.id,
@@ -141,12 +146,13 @@ async function createPostedInstallmentInvoice(installment, contract) {
       installment_id: installment.sourceKey,
       installment_number: installment.installmentNumber,
       due_milestone: installment.dueMilestone,
-      contract_installment_amount: money(installment.dueAmount),
+      contract_installment_amount: amount,
+      ...(displayItems ? { items: displayItems } : {}),
     }),
     lines: [{
-      description,
+      description: lineDescription,
       quantity: 1,
-      unit_price: money(installment.dueAmount),
+      unit_price: amount,
       discount_percent: 0,
     }],
   });

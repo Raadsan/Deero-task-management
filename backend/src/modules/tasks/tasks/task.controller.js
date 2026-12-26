@@ -1270,11 +1270,10 @@ async function applyHoldChange(scope, taskId, change, actor) {
       const excuseAdded =
         scheduleExcuseEntries(nextFeat).length
         > scheduleExcuseEntries(task.features).length;
-      let status = holding ? "on_hold" : excuseAdded ? task.status : "in_progress";
-      if (!holding) {
-        const evalStatus = excuseAdded ? task.status : "in_progress";
+      let status = holding ? "on_hold" : excuseAdded ? "excused" : "in_progress";
+      if (!holding && !excuseAdded) {
         const life = evaluateTaskLifecycle(
-          { ...task, status: evalStatus, features, progress: task.progress },
+          { ...task, status: "in_progress", features, progress: task.progress },
           now,
         );
         if (life.persistStatus && life.persistStatus !== "on_hold") {

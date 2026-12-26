@@ -4,6 +4,7 @@ import { prisma } from "../../../../lib/prisma.js";
 import { logAudit } from "../../../../utils/auditHelper.js";
 import { resolvePublicTemplateUrl, saveTemplateBackground } from "../../../../lib/document-template-files.js";
 import { generateQuotationPdfFromTemplate } from "./pdfQuotationService.js";
+import { resolveContractInvoiceDisplayItems } from "../../../../lib/project-invoice-display.js";
 
 const DEFAULT_QUOTATION_HTML = `
 <!DOCTYPE html>
@@ -951,8 +952,11 @@ export const renderInvoiceDocument = async (req, res) => {
     const paidNum = Number(invoice.paid_amount ?? (Number(invoice.amount_total) - Number(invoice.amount_due)));
     const paid = paidNum.toFixed(0);
 
-    // Items rows from saved lines or meta items
-    const displayItems = Array.isArray(meta?.items) && meta.items.length > 0
+    const projectDisplayItems = await resolveContractInvoiceDisplayItems(invoice);
+    // Items rows from project services, saved meta, or invoice lines
+    const displayItems = Array.isArray(projectDisplayItems) && projectDisplayItems.length > 0
+      ? projectDisplayItems
+      : Array.isArray(meta?.items) && meta.items.length > 0
       ? meta.items
       : (invoice.customer_invoice_lines || []).map((l) => ({
           service_type: l.products?.name || "Service",

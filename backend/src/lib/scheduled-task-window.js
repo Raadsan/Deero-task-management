@@ -1266,10 +1266,24 @@ export async function repairMiscompletedRejectedTasks(prisma, now = new Date()) 
   return fixed;
 }
 
+function persistedStatusForProjectScheduleSync(task, evaluation) {
+  const status = String(evaluation?.status || "").toLowerCase();
+  const allowed = [
+    "pending",
+    "in_progress",
+    "overdue",
+    "on_hold",
+    "excused",
+    "completed",
+    "pending_review",
+  ];
+  return allowed.includes(status) ? status : String(task.status || "pending").toLowerCase();
+}
+
 export async function syncScheduledTaskActivation(prisma, now = new Date()) {
   const tasks = await prisma.task.findMany({
     where: {
-      status: { in: ["pending", "in_progress", "overdue", "on_hold"] },
+      status: { in: ["pending", "in_progress", "overdue", "on_hold", "excused"] },
       projectId: { not: null },
     },
     select: { id: true, status: true, progress: true, features: true, completedAt: true, startDate: true },
@@ -1293,6 +1307,19 @@ export async function syncScheduledTaskActivation(prisma, now = new Date()) {
 
     if (evaluation.status === "pending_review") continue;
 
+    if (evaluation.status === "excused") {
+      const features = applyScheduledFeatures(task.features, evaluation, now);
+      const previousStatus = String(objectFeatures(task.features)?.projectStatus || "");
+      const persistStatus = persistedStatusForProjectScheduleSync(task, evaluation);
+      if (task.status === persistStatus && previousStatus === "EXCUSED") continue;
+      await prisma.task.update({
+        where: { id: task.id },
+        data: { status: persistStatus, features },
+      });
+      updated += 1;
+      continue;
+    }
+
     if (evaluation.status === "completed") {
       const features = applyScheduledFeatures(task.features, evaluation, now);
       const previousStatus = String(objectFeatures(task.features)?.projectStatus || "");
@@ -1313,10 +1340,11 @@ export async function syncScheduledTaskActivation(prisma, now = new Date()) {
     const features = applyScheduledFeatures(task.features, evaluation, now);
     const previousStatus = String(objectFeatures(task.features)?.projectStatus || "");
     const startChanged = evaluation.startAt && (!task.startDate || new Date(task.startDate).getTime() !== evaluation.startAt.getTime());
-    if (task.status === evaluation.status && previousStatus === evaluation.projectStatus && !startChanged) continue;
+    const persistStatus = persistedStatusForProjectScheduleSync(task, evaluation);
+    if (task.status === persistStatus && previousStatus === evaluation.projectStatus && !startChanged) continue;
     const durationBased = isDurationBasedProjectTask(task);
-  const updateData = {
-      status: evaluation.status,
+    const updateData = {
+      status: persistStatus,
       features,
     };
     if (!durationBased && evaluation.startAt) {

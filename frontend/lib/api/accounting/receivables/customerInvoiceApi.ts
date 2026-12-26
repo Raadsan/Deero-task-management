@@ -56,6 +56,16 @@ export type CustomerInvoice = AccountingRecord & {
   customers?: { id: number; name: string; phone?: string; email?: string; client?: CustomerInvoice['client'] };
   currencies?: { id: number; code: string; symbol?: string };
   customer_invoice_lines?: CustomerInvoiceLine[];
+  invoice_display_items?: Array<{
+    service_type?: string;
+    description?: string;
+    qty?: number;
+    quantity?: number;
+    rate?: number;
+    unit_price?: number;
+    is_free?: boolean;
+    amount?: number;
+  }>;
 };
 const crud = createAccountingCrudApi<CustomerInvoice>('/accounting/customer-invoices');
 export const customerInvoiceApi = {

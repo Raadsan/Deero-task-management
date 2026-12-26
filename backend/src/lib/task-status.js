@@ -14,7 +14,7 @@ export function isTaskPastDeadline(deadline, extraTimeMinutes = 0) {
 
 export function resolveTaskStatus(task) {
   const db = normalizeDbStatus(task.status);
-  if (db === "completed" || db === "pending_review" || db === "on_hold") return db;
+  if (db === "completed" || db === "pending_review" || db === "on_hold" || db === "excused") return db;
   if (isTaskPastDeadline(task.deadline, task.extraTimeMinutes)) return "overdue";
   return db || "pending";
 }

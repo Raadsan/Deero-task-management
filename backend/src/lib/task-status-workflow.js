@@ -9,6 +9,7 @@ export const TASK_STATUSES = [
   "pending_review",
   "overdue",
   "on_hold",
+  "excused",
   "completed",
 ];
 
@@ -23,7 +24,12 @@ export function isTerminalStatus(status) {
 
 export function isProgressLockedStatus(status) {
   const s = normalizeDbStatus(status);
-  return s === "pending" || s === "pending_review" || s === "on_hold" || s === "completed" || s === "overdue";
+  return s === "pending"
+    || s === "pending_review"
+    || s === "on_hold"
+    || s === "excused"
+    || s === "completed"
+    || s === "overdue";
 }
 
 export function canManageTaskLifecycle(role) {

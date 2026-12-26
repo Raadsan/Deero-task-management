@@ -1,6 +1,11 @@
 'use client';
 
-import { accountingToast } from '@/lib/accounting-ui';
+import {
+  accountingDialogXWideClass,
+  accountingToast,
+  btnFormCancel,
+  configDialogFooterClass,
+} from '@/lib/accounting-ui';
 
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import Link from 'next/link';
@@ -22,6 +27,8 @@ import {
   Layers,
   PieChart,
   Wallet,
+  Loader2,
+  Receipt,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { accountingReportApi } from '@/lib/api/accounting/accountingReportApi';
@@ -34,6 +41,13 @@ import { accountingJournalApi } from '@/lib/api/accounting/ledger/journalApi';
 import AccountingPageShell from '@/components/accounting/AccountingPageShell';
 import { dashboardCardClass } from '@/lib/dashboard-ui';
 import DashboardDataTable, { type DashboardTableColumn } from '@/components/Shared/DashboardDataTable';
+import {
+  Dialog,
+  DialogContent,
+  DialogTitle,
+  DialogFooter,
+} from '@/components/ui/dialog';
+import { Button } from '@/components/ui/button';
 
 export type FinancialReportKind =
   | 'general-ledger'
@@ -119,6 +133,23 @@ export default function FinancialReportsPage({ kind }: { kind: FinancialReportKi
   const [data, setData] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
   const [catalogReady, setCatalogReady] = useState(false);
+  const [pnlDrillDown, setPnlDrillDown] = useState<{
+    accountId: number;
+    accountCode: string;
+    accountName: string;
+    amount: number;
+  } | null>(null);
+
+  const openPnLDrillDown = useCallback((row: Row) => {
+    const accountId = Number(row.account_id);
+    if (!accountId) return;
+    setPnlDrillDown({
+      accountId,
+      accountCode: String(row.account_code ?? ''),
+      accountName: String(row.account_name ?? ''),
+      amount: Number(row.balance ?? 0),
+    });
+  }, []);
 
   const navigateToGeneralLedger = useCallback(
     (accountId: number) => {
@@ -405,10 +436,27 @@ export default function FinancialReportsPage({ kind }: { kind: FinancialReportKi
               kind={kind}
               data={data}
               onTrialBalanceAccountNavigate={kind === 'trial-balance' ? navigateToGeneralLedger : undefined}
+              onPnLAccountDrillDown={kind === 'profit-and-loss' ? openPnLDrillDown : undefined}
             />
           )}
         </section>
       </div>
+
+      <AccountActivityDrillDown
+        open={Boolean(pnlDrillDown)}
+        onOpenChange={(open) => {
+          if (!open) setPnlDrillDown(null);
+        }}
+        account={pnlDrillDown}
+        companyId={Number(companyId) || 0}
+        startDate={startDate}
+        endDate={endDate}
+        periodId={periodId ? Number(periodId) : undefined}
+        onOpenFullLedger={(accountId) => {
+          setPnlDrillDown(null);
+          navigateToGeneralLedger(accountId);
+        }}
+      />
     </AccountingPageShell>
   );
 }
@@ -567,10 +615,12 @@ function ReportContent({
   kind,
   data,
   onTrialBalanceAccountNavigate,
+  onPnLAccountDrillDown,
 }: {
   kind: FinancialReportKind;
   data: unknown;
   onTrialBalanceAccountNavigate?: (accountId: number) => void;
+  onPnLAccountDrillDown?: (row: Row) => void;
 }) {
   if (kind === 'general-ledger') {
     const report = data as {
@@ -672,22 +722,36 @@ function ReportContent({
       <div className="p-5 space-y-6">
         <div className="grid gap-6 lg:grid-cols-2">
           <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs">
-            <Statement title="Revenue" rows={revenueRows} total={revenueTotal} />
+            <Statement title="Revenue" rows={revenueRows} total={revenueTotal} onAmountClick={onPnLAccountDrillDown} />
             {cogsTotal > 0.005 ? (
               <div className="mt-4 border-t border-zinc-100 pt-4">
-                <Statement title="Cost of Sales" rows={report.cost_of_sales?.accounts || []} total={cogsTotal} />
+                <Statement
+                  title="Cost of Sales"
+                  rows={report.cost_of_sales?.accounts || []}
+                  total={cogsTotal}
+                  onAmountClick={onPnLAccountDrillDown}
+                />
               </div>
             ) : null}
           </div>
           <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs">
-            <Statement title="Operating Expenses" rows={operatingRows} total={operatingTotal} />
+            <Statement title="Operating Expenses" rows={operatingRows} total={operatingTotal} onAmountClick={onPnLAccountDrillDown} />
             {(report.other_expenses?.accounts?.length || 0) > 0 ? (
               <div className="mt-4 border-t border-zinc-100 pt-4">
-                <Statement title="Other Expenses" rows={report.other_expenses?.accounts || []} total={Number(report.other_expenses?.total || 0)} />
+                <Statement
+                  title="Other Expenses"
+                  rows={report.other_expenses?.accounts || []}
+                  total={Number(report.other_expenses?.total || 0)}
+                  onAmountClick={onPnLAccountDrillDown}
+                />
               </div>
             ) : null}
           </div>
         </div>
+
+        {onPnLAccountDrillDown ? (
+          <p className="text-xs text-zinc-500 px-1">Click any amount to see posted journal lines and where it came from.</p>
+        ) : null}
 
         <div className="flex justify-between items-center rounded-xl border border-zinc-200 bg-zinc-50 px-5 py-3 text-sm font-semibold text-zinc-800">
           <span>Gross Profit</span>
@@ -1081,24 +1145,380 @@ function ReportTable({
   );
 }
 
-function Statement({ title, rows, total }: { title: string; rows: Row[]; total: number }) {
+function Statement({
+  title,
+  rows,
+  total,
+  onAmountClick,
+}: {
+  title: string;
+  rows: Row[];
+  total: number;
+  onAmountClick?: (row: Row) => void;
+}) {
+  const amountButtonClass =
+    'tabular-nums font-semibold text-primary underline-offset-2 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 rounded px-0.5';
+
   return (
     <section className="mb-5">
       <h3 className="border-b pb-2 font-bold">{title}</h3>
       {rows.map((row) => (
-        <div key={String(row.account_id ?? row.account_code)} className="flex justify-between border-b border-dashed py-2 text-sm">
-          <span>
+        <div key={String(row.account_id ?? row.account_code)} className="flex justify-between gap-3 border-b border-dashed py-2 text-sm">
+          <button
+            type="button"
+            className="min-w-0 flex-1 text-left hover:text-primary disabled:cursor-default"
+            disabled={!onAmountClick || !row.account_id}
+            onClick={() => onAmountClick?.(row)}
+            title={onAmountClick ? 'View source transactions' : undefined}
+          >
             {String(row.account_code)} — {String(row.account_name)}
-          </span>
-          <span className="tabular-nums">{money(row.balance)}</span>
+          </button>
+          {onAmountClick && row.account_id ? (
+            <button type="button" className={amountButtonClass} onClick={() => onAmountClick(row)} title="View source transactions">
+              {money(row.balance)}
+            </button>
+          ) : (
+            <span className="tabular-nums">{money(row.balance)}</span>
+          )}
         </div>
       ))}
       <div className="mt-2 flex justify-between rounded-lg bg-muted px-3 py-2 font-bold">
         <span>Total {title}</span>
-        <span>{money(total)}</span>
+        <span className="tabular-nums">{money(total)}</span>
       </div>
     </section>
   );
+}
+
+type LedgerDrillLine = {
+  date?: unknown;
+  entry_number?: unknown;
+  journal?: unknown;
+  reference?: unknown;
+  source?: unknown;
+  source_type?: string | null;
+  source_id?: number | null;
+  description?: unknown;
+  partner_name?: string | null;
+  debit?: number;
+  credit?: number;
+  running_balance?: number;
+};
+
+function sourceDocumentHref(sourceType?: string | null, sourceId?: number | null): string | null {
+  if (!sourceType || !sourceId) return null;
+  const id = Number(sourceId);
+  if (!Number.isFinite(id) || id <= 0) return null;
+  if (sourceType === 'customer_invoice') return `/accounting/customer-invoices?highlight=${id}`;
+  if (sourceType === 'customer_receipt') return `/accounting/customer-receipts?highlight=${id}`;
+  if (sourceType === 'vendor_bill' || sourceType === 'supplier_bill') return `/accounting/vendor-bills?highlight=${id}`;
+  return null;
+}
+
+function AccountActivityDrillDown({
+  open,
+  onOpenChange,
+  account,
+  companyId,
+  startDate,
+  endDate,
+  periodId,
+  onOpenFullLedger,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  account: { accountId: number; accountCode: string; accountName: string; amount: number } | null;
+  companyId: number;
+  startDate: string;
+  endDate: string;
+  periodId?: number;
+  onOpenFullLedger: (accountId: number) => void;
+}) {
+  const [loading, setLoading] = useState(false);
+  const [lines, setLines] = useState<LedgerDrillLine[]>([]);
+  const [totals, setTotals] = useState({ debit: 0, credit: 0, closing: 0 });
+
+  useEffect(() => {
+    if (!open || !account?.accountId || !companyId) {
+      setLines([]);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    accountingReportApi
+      .getGeneralLedger({
+        companyId,
+        startDate: periodId ? undefined : startDate,
+        endDate: periodId ? undefined : endDate,
+        periodId,
+        accountId: account.accountId,
+      })
+      .then((report) => {
+        if (cancelled) return;
+        const block = (report?.accounts || []).find(
+          (row: { account_id?: number }) => Number(row.account_id) === account.accountId,
+        ) || (report?.accounts || [])[0];
+        const activity = (block?.lines || []) as LedgerDrillLine[];
+        setLines(activity);
+        setTotals({
+          debit: Number(block?.total_debit || 0),
+          credit: Number(block?.total_credit || 0),
+          closing: Number(block?.closing_balance ?? account.amount),
+        });
+      })
+      .catch((error) => {
+        if (!cancelled) accountingToast(message(error), 'error');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, account?.accountId, account?.amount, companyId, endDate, periodId, startDate]);
+
+  const periodHint = periodId
+    ? 'Selected fiscal period'
+  : startDate && endDate
+    ? `${startDate} → ${endDate}`
+    : 'Report period';
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        showCloseButton
+        className={cn(
+          accountingDialogXWideClass,
+          'flex max-h-[min(90vh,820px)] flex-col gap-0 overflow-hidden p-0',
+        )}
+      >
+        <div className="relative shrink-0 border-b border-zinc-200 bg-gradient-to-r from-white via-orange-50/40 to-white px-5 py-4">
+          <div className="flex items-start gap-3 pr-8">
+            <div className="flex size-11 shrink-0 items-center justify-center rounded-xl bg-[#ea580c]/10 text-[#ea580c] ring-1 ring-[#ea580c]/15">
+              <Layers className="size-5" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                {account?.accountCode ? (
+                  <span className="rounded-md bg-zinc-900 px-2 py-0.5 font-mono text-[11px] font-bold text-white">
+                    {account.accountCode}
+                  </span>
+                ) : null}
+                <DialogTitle className="text-left text-base font-bold text-zinc-900 leading-tight">
+                  {account?.accountName || 'Account activity'}
+                </DialogTitle>
+              </div>
+              <p className="mt-1 text-xs text-zinc-500">{periodHint} · posted journal lines</p>
+            </div>
+          </div>
+
+          <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <DrillStat label="Transactions" value={String(lines.length)} loading={loading} />
+            <DrillStat label="Total debit" value={ledgerAmountLabel(totals.debit)} loading={loading} muted />
+            <DrillStat label="Total credit" value={ledgerAmountLabel(totals.credit)} loading={loading} accent />
+            <DrillStat
+              label="P&L balance"
+              value={`$${money(account?.amount ?? totals.closing)}`}
+              loading={loading}
+              highlight
+            />
+          </div>
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-auto bg-zinc-50/80 px-4 py-3 sm:px-5">
+          {loading ? (
+            <div className="flex flex-col items-center justify-center gap-3 py-16 text-zinc-500">
+              <Loader2 className="size-8 animate-spin text-[#ea580c]" />
+              <p className="text-sm font-medium">Loading transactions…</p>
+            </div>
+          ) : lines.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-zinc-200 bg-white py-16 text-center">
+              <Receipt className="size-10 text-zinc-300" />
+              <p className="text-sm font-medium text-zinc-600">No posted lines in this period</p>
+              <p className="text-xs text-zinc-400">Try widening the date range or pick another fiscal period.</p>
+            </div>
+          ) : (
+            <div className="overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-xs">
+              <div className="max-h-[min(52vh,480px)] overflow-auto">
+                <table className="w-full border-collapse text-left text-[11px] sm:text-xs">
+                  <thead className="sticky top-0 z-10 bg-primary text-primary-foreground shadow-sm">
+                    <tr>
+                      <th className="px-3 py-2.5 font-semibold uppercase tracking-wider">Date</th>
+                      <th className="px-3 py-2.5 font-semibold uppercase tracking-wider">Entry</th>
+                      <th className="px-3 py-2.5 font-semibold uppercase tracking-wider">Source</th>
+                      <th className="hidden px-3 py-2.5 font-semibold uppercase tracking-wider sm:table-cell">Description</th>
+                      <th className="px-3 py-2.5 text-right font-semibold uppercase tracking-wider">Debit</th>
+                      <th className="px-3 py-2.5 text-right font-semibold uppercase tracking-wider">Credit</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {lines.map((line, index) => {
+                      const href = sourceDocumentHref(line.source_type, line.source_id);
+                      const ref = line.reference ? String(line.reference) : '';
+                      const sourceTitle = line.source ? String(line.source) : 'Journal entry';
+                      const debit = Number(line.debit || 0);
+                      const credit = Number(line.credit || 0);
+                      return (
+                        <tr
+                          key={`${line.entry_number}-${index}`}
+                          className={cn(
+                            'border-b border-zinc-100 align-top transition-colors hover:bg-orange-50/40',
+                            index % 2 === 1 && 'bg-zinc-50/60',
+                          )}
+                        >
+                          <td className="px-3 py-2.5 whitespace-nowrap font-medium text-zinc-700">
+                            {ledgerShortDate(line.date)}
+                          </td>
+                          <td className="px-3 py-2.5 whitespace-nowrap">
+                            <span className="inline-flex rounded-md bg-zinc-100 px-2 py-0.5 font-mono text-[10px] font-bold text-zinc-800">
+                              {String(line.entry_number ?? '—')}
+                            </span>
+                          </td>
+                          <td className="max-w-[200px] px-3 py-2.5">
+                            {href ? (
+                              <Link
+                                href={href}
+                                className="inline-flex max-w-full items-center gap-1 rounded-full border border-orange-200 bg-orange-50 px-2 py-0.5 text-[10px] font-semibold text-[#c2410c] hover:bg-orange-100"
+                                onClick={() => onOpenChange(false)}
+                              >
+                                <FileText className="size-3 shrink-0" />
+                                <span className="truncate">{ref || sourceTitle}</span>
+                              </Link>
+                            ) : (
+                              <span className="text-zinc-700">{ref || sourceTitle}</span>
+                            )}
+                            {line.partner_name ? (
+                              <div className="mt-1 truncate text-[10px] text-zinc-500">{line.partner_name}</div>
+                            ) : null}
+                          </td>
+                          <td className="hidden px-3 py-2.5 text-zinc-600 sm:table-cell">{String(line.description ?? '—')}</td>
+                          <td className="px-3 py-2.5 text-right tabular-nums font-medium text-blue-700">
+                            {debit > 0.005 ? money(debit) : <span className="text-zinc-300">—</span>}
+                          </td>
+                          <td className="px-3 py-2.5 text-right tabular-nums font-semibold text-emerald-700">
+                            {credit > 0.005 ? money(credit) : <span className="text-zinc-300">—</span>}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-200 bg-zinc-50 px-4 py-3 text-xs font-bold text-zinc-800">
+                <span>Period totals</span>
+                <div className="flex flex-wrap gap-4 tabular-nums">
+                  <span>
+                    Debit{' '}
+                    <span className={totals.debit > 0.005 ? 'text-blue-700' : 'text-zinc-400'}>
+                      {ledgerAmountLabel(totals.debit)}
+                    </span>
+                  </span>
+                  <span>
+                    Credit{' '}
+                    <span className={totals.credit > 0.005 ? 'text-emerald-700' : 'text-zinc-400'}>
+                      {ledgerAmountLabel(totals.credit)}
+                    </span>
+                  </span>
+                  <span className="rounded-lg bg-white px-2 py-1 ring-1 ring-zinc-200">
+                    Closing ${money(totals.closing)}
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <DialogFooter className={cn(configDialogFooterClass, 'shrink-0 flex-row justify-between gap-3 sm:justify-between')}>
+          <p className="text-xs text-zinc-500">
+            {lines.length > 0 ? (
+              <>
+                <span className="font-semibold text-zinc-700">{lines.length}</span> line
+                {lines.length === 1 ? '' : 's'} · balance matches P&amp;L for this account
+              </>
+            ) : (
+              'Source documents open in accounting modules'
+            )}
+          </p>
+          <div className="flex shrink-0 gap-2">
+            <Button type="button" variant="outline" size="sm" className={btnFormCancel} onClick={() => onOpenChange(false)}>
+              Close
+            </Button>
+            {account ? (
+              <Button
+                type="button"
+                size="sm"
+                className="bg-[#ea580c] font-bold text-white shadow-sm hover:bg-orange-700"
+                onClick={() => onOpenFullLedger(account.accountId)}
+              >
+                Open full ledger
+              </Button>
+            ) : null}
+          </div>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function ledgerShortDate(value: unknown) {
+  if (!value) return '—';
+  const date = new Date(String(value));
+  if (Number.isNaN(date.getTime())) return '—';
+  return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+/** Zero debit/credit shows em dash (revenue accounts often have no debits). */
+function ledgerAmountLabel(value: number) {
+  return Number(value || 0) > 0.005 ? `$${money(value)}` : '—';
+}
+
+function DrillStat({
+  label,
+  value,
+  loading,
+  muted,
+  accent,
+  highlight,
+}: {
+  label: string;
+  value: string;
+  loading?: boolean;
+  muted?: boolean;
+  accent?: boolean;
+  highlight?: boolean;
+}) {
+  return (
+    <div
+      className={cn(
+        'rounded-lg border px-3 py-2',
+        highlight
+          ? 'border-[#ea580c]/30 bg-white shadow-xs ring-1 ring-[#ea580c]/10'
+          : 'border-zinc-200/80 bg-white/90',
+      )}
+    >
+      <p className="text-[10px] font-bold uppercase tracking-wide text-zinc-400">{label}</p>
+      {loading ? (
+        <MotionBar className="mt-1.5" />
+      ) : (
+        <p
+          className={cn(
+            'mt-0.5 text-sm font-extrabold tabular-nums tracking-tight',
+            value === '—' && 'text-zinc-400',
+            highlight && value !== '—' && 'text-[#ea580c]',
+            accent && !highlight && value !== '—' && 'text-emerald-700',
+            muted && !highlight && value !== '—' && 'text-zinc-600',
+            !highlight && !accent && !muted && value !== '—' && 'text-zinc-900',
+          )}
+        >
+          {value}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function MotionBar({ className }: { className?: string }) {
+  return <div className={cn('h-5 w-16 animate-pulse rounded-md bg-zinc-200', className)} />;
 }
 
 type MetricCardProps = {

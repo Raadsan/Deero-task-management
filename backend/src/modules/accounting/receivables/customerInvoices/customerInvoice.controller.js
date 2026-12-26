@@ -1,6 +1,11 @@
 import prisma from '../../../../config/db.js'
 import { logAudit } from '../../../../utils/auditHelper.js'
 import { findAccountingCustomerForClient } from '../../../shared/customers/customer.service.js'
+import {
+  invoiceDisplayItemsFromProject,
+  loadProjectInvoiceDisplaysByProjectId,
+  shouldReplaceWithProjectInvoiceDisplay,
+} from '../../../../lib/project-invoice-display.js'
 
 const invoiceInclude = {
   customers: {
@@ -182,13 +187,6 @@ function invoiceDisplayStatus(invoice) {
   if (invoice.state !== 'posted') return 'DRAFT'
   const due = money2(invoice.amount_due)
   if (due <= 0.005) return 'PAID'
-  const dueDate = invoice.due_date ? new Date(invoice.due_date) : null
-  const today = new Date()
-  today.setHours(0, 0, 0, 0)
-  if (dueDate && !Number.isNaN(dueDate.getTime())) {
-    dueDate.setHours(0, 0, 0, 0)
-    if (dueDate < today) return 'OVERDUE'
-  }
   const advance = money2(invoice.advance_credit_applied)
   const cash = money2(Math.max(0, Number(invoice.paid_amount || 0) - advance))
   if (advance > 0.005 || cash > 0.005) return 'PARTIALLY_PAID'
@@ -280,6 +278,7 @@ async function attachInvoiceContext(invoices, withPayments = false) {
   ])
   const byId = new Map(contracts.map((contract) => [contract.id, contract]))
   const byNumber = new Map(contracts.map((contract) => [contract.contractNumber, contract]))
+  const projectDisplayById = await loadProjectInvoiceDisplaysByProjectId(projects)
   const decorated = list.map((invoice) => {
     const contract = byId.get(invoice.contract_id) || byNumber.get(invoice.contract_number) || byNumber.get(invoice.customer_reference) || null
     const installment = installments.find((row) => (
@@ -298,8 +297,21 @@ async function attachInvoiceContext(invoices, withPayments = false) {
         amount: money2(row.allocated_amount),
         reference: row.customer_receipts?.reference || null,
       }))
+    const meta = parseInvoiceNotes(invoice.notes)
+    let invoice_display_items = null
+    if (project && shouldReplaceWithProjectInvoiceDisplay(meta, invoice.customer_invoice_lines)) {
+      const display = projectDisplayById.get(project.id)
+      const unitPrice = Number(
+        invoice.customer_invoice_lines?.[0]?.unit_price
+        ?? meta?.contract_installment_amount
+        ?? invoice.amount_untaxed
+        ?? 0,
+      )
+      invoice_display_items = invoiceDisplayItemsFromProject(display, unitPrice)
+    }
     return {
       ...invoice,
+      invoice_display_items,
       contract_id: contract?.id || invoice.contract_id || null,
       contract_number: contract?.contractNumber || invoice.contract_number || null,
       contract_title: contract?.title || null,
